@@ -239,9 +239,9 @@ class Predictor:
         Only a [chunk_rows, num_train] block of paper-to-paper scores exists at
         any moment, instead of the full [num_test, num_train] matrix. Every
         step after the matrix product works row by row (normalization with a
-        global min/max, the venue-weight transform, and the per-reviewer
-        max/mean/quantile over dim=1), so the result matches computing the
-        whole matrix at once.
+        global min/max, the venue-weight transform, and each reviewer's
+        max/mean/quantile over their papers), so the result matches computing
+        the whole matrix at once.
         """
         columns = self._reviewer_columns(train_id_list, train_bad_id_set, train_weight_tensor)
         num_test = paper_emb_test.shape[0]
@@ -272,6 +272,7 @@ class Predictor:
             print("Skipping normalization of scores...")
 
         print(f"Computing {self.metadata_prefix} per-reviewer scores...", flush=True)
+        groups = self._group_by_paper_count(columns)
         scores = torch.empty((num_test, len(columns)), dtype=paper_emb_train.dtype)
         p2p_dict = {} if self.dump_p2p else None
         for start in starts:
@@ -281,12 +282,19 @@ class Predictor:
                 self._add_p2p_rows(p2p_dict, chunk, test_id_list[start:end], train_id_list)
             if min_val is not None:
                 self._normalize_(chunk, min_val, max_val)
-            for col, (_, paper_idx, log_weights) in enumerate(columns):
-                paper_aff = chunk[:, paper_idx]
-                if log_weights is not None:
-                    # Logit-space transformation preserves bounds and probability mass
-                    paper_aff = torch.sigmoid(torch.logit(paper_aff, eps=1e-8) + log_weights)
-                scores[start:end, col] = self._reduce(paper_aff)
+            for cols, paper_idx, log_weights in groups:
+                # Score a whole group of reviewers at once: gather their papers
+                # into a [rows, reviewers, papers] block and reduce over papers.
+                # Sub-batch the reviewers so that block stays within budget.
+                per_reviewer = chunk.shape[0] * paper_idx.shape[1] * chunk.element_size()
+                step = chunk_rows(per_reviewer, self.score_chunk_bytes)
+                for g in range(0, len(cols), step):
+                    paper_aff = chunk[:, paper_idx[g:g + step]]
+                    if log_weights is not None:
+                        # Logit-space transformation preserves bounds and probability mass
+                        paper_aff = torch.sigmoid(torch.logit(paper_aff, eps=1e-8) + log_weights[g:g + step])
+                    scores[start:end, cols[g:g + step]] = self._reduce(paper_aff)
+                    del paper_aff
             del chunk
         if p2p_dict is not None:
             self._write_p2p(p2p_dict, p2p_path)
@@ -317,21 +325,41 @@ class Predictor:
             log_weights = None
             if self.venue_specific_weights:
                 train_weight_j = train_weight_tensor[paper_idx]
-                log_weights = torch.log(torch.clamp(train_weight_j, min=epsilon)).unsqueeze(0)
+                log_weights = torch.log(torch.clamp(train_weight_j, min=epsilon))
             columns.append((reviewer_id, paper_idx, log_weights))
         return columns
 
+    @staticmethod
+    def _group_by_paper_count(columns):
+        """Group reviewer columns by number of publications.
+
+        Returns (output column indices [n], paper indices [n, k], log-weights
+        [n, k] or None) per group, so each group is scored with one batched
+        gather and reduction instead of one small operation per reviewer.
+        """
+        by_count = {}
+        for col, (_, paper_idx, _) in enumerate(columns):
+            by_count.setdefault(len(paper_idx), []).append(col)
+        groups = []
+        for cols in by_count.values():
+            paper_idx = torch.stack([columns[c][1] for c in cols])
+            log_weights = None
+            if columns[cols[0]][2] is not None:
+                log_weights = torch.stack([columns[c][2] for c in cols])
+            groups.append((torch.tensor(cols, dtype=torch.long), paper_idx, log_weights))
+        return groups
+
     def _reduce(self, paper_aff):
-        """Collapse a reviewer's [rows, num_papers] scores to one score per row."""
+        """Collapse scores over a reviewer's papers (the last dim) to one score each."""
         if self.percentile_select is not None:
             # q=1.0 (percentile_select=100) -> max score
             # q=0.5 (percentile_select=50) -> median score
             # q=0.0 (percentile_select=0) -> min score
             q = max(0.0, min(1.0, self.percentile_select / 100.0))
-            return torch.quantile(paper_aff, q, dim=1, interpolation='linear')
+            return torch.quantile(paper_aff, q, dim=-1, interpolation='linear')
         if self.average_score:
-            return paper_aff.mean(dim=1)
-        return paper_aff.amax(dim=1)
+            return paper_aff.mean(dim=-1)
+        return paper_aff.amax(dim=-1)
 
     @staticmethod
     def _normalize_(p2p, min_val, max_val):
