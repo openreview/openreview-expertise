@@ -1520,6 +1520,38 @@ def test_chunked_scoring_matches_full_matrix(tmp_path, capsys, mode, avg, max_sc
             )
 
 
+@pytest.mark.parametrize("normalize_scores", [True, False])
+def test_chunked_scoring_is_bit_identical_to_one_chunk(tmp_path, normalize_scores):
+    """With at least two rows per chunk, chunked scores must equal single-chunk
+    scores bit for bit. A one-row matmul takes a different BLAS path and
+    rounds differently, which flips cells by one 4-decimal step, so a leftover
+    single row must not become a chunk of its own."""
+    rng = np.random.default_rng(seed=19)
+    num_papers, num_submissions = 300, 25
+    archive_dir, sub_dir, pub_path, sub_path, _, _ = _write_random_scoring_inputs(
+        tmp_path, rng, num_papers, num_reviewers=40, num_submissions=num_submissions
+    )
+    row_bytes = (num_papers + 1) * 4
+
+    def score(label, budget):
+        predictor = _make_predictor(tmp_path / label, average_score=False, max_score=True, dump_p2p=True)
+        predictor.normalize_scores = normalize_scores
+        predictor.score_chunk_bytes = budget
+        predictor.set_archives_dataset(ArchivesDataset(archives_path=archive_dir))
+        predictor.set_submissions_dataset(SubmissionsDataset(submissions_path=sub_dir))
+        p2p_path = tmp_path / f"{label}_p2p.json"
+        predictor.all_scores(publications_path=pub_path, submissions_path=sub_path, p2p_path=p2p_path)
+        return predictor.scores_matrix, p2p_path.read_text()
+
+    expected_scores, expected_p2p = score("single", SCORE_CHUNK_BYTES)
+    mismatched = []
+    for rows in range(2, num_submissions):
+        scores, p2p = score(f"rows{rows}", rows * row_bytes)
+        if not torch.equal(scores, expected_scores) or p2p != expected_p2p:
+            mismatched.append(rows)
+    assert mismatched == []
+
+
 @pytest.mark.parametrize("normalize_scores,low", [(True, 0.0), (False, -1.0)])
 def test_ensemble_merge_in_place_matches_full_merge(normalize_scores, low):
     """The ensemble merges the SPECTER2 and SciNCL matrices in place, and then releases the component matrices, so at most two full

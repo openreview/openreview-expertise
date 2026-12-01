@@ -31,6 +31,19 @@ def chunk_rows(row_bytes, budget_bytes):
     return max(1, budget_bytes // max(1, row_bytes))
 
 
+def chunk_bounds(num_rows, rows):
+    """(start, end) of consecutive chunks of at most `rows` rows covering `num_rows`.
+
+    A leftover single row joins the previous chunk instead of becoming its own:
+    a one-row matmul takes a different BLAS path (matrix-vector) and rounds
+    differently from the full product, which can flip a 4-decimal score.
+    """
+    bounds = [(start, min(start + rows, num_rows)) for start in range(0, num_rows, rows)]
+    if rows > 1 and len(bounds) > 1 and bounds[-1][1] - bounds[-1][0] == 1:
+        bounds[-2:] = [(bounds[-2][0], num_rows)]
+    return bounds
+
+
 class Predictor:
     # Subclasses set these: the prefix of their work_dir metadata files and
     # the model name used in log lines.
@@ -242,11 +255,11 @@ class Predictor:
         num_test = paper_emb_test.shape[0]
         num_train = paper_emb_train.shape[0]
         rows = chunk_rows(num_train * paper_emb_train.element_size(), self.score_chunk_bytes)
-        starts = range(0, num_test, rows)
-        print(f"Scoring {num_test} submissions x {num_train} publications in {len(starts)} chunk(s) of up to {rows} submissions", flush=True)
+        bounds = chunk_bounds(num_test, rows)
+        print(f"Scoring {num_test} submissions x {num_train} publications in {len(bounds)} chunk(s) of up to {max((end - start for start, end in bounds), default=0)} submissions", flush=True)
 
-        def p2p_chunk(start):
-            return self._p2p_chunk(paper_emb_test, paper_emb_train, start, rows)
+        def p2p_chunk(start, end):
+            return self._p2p_chunk(paper_emb_test, paper_emb_train, start, end - start)
 
         min_val = max_val = None
         reuse = None
@@ -254,13 +267,13 @@ class Predictor:
             # Min-max normalization uses the extremes of the whole matrix, so
             # find them in a first pass over the same chunks.
             print("Normalizing scores...")
-            for start in starts:
-                chunk = p2p_chunk(start)
+            for start, end in bounds:
+                chunk = p2p_chunk(start, end)
                 if chunk.numel():
                     chunk_min, chunk_max = torch.aminmax(chunk)
                     min_val = chunk_min if min_val is None else torch.minimum(min_val, chunk_min)
                     max_val = chunk_max if max_val is None else torch.maximum(max_val, chunk_max)
-                if len(starts) == 1:
+                if len(bounds) == 1:
                     reuse = chunk  # single chunk: no need to compute it twice
                 # Free each block before the next one is allocated, so only one
                 # similarity block exists at a time.
@@ -272,12 +285,11 @@ class Predictor:
         groups = self._group_by_paper_count(columns)
         scores = torch.empty((num_test, len(columns)), dtype=paper_emb_train.dtype)
         p2p_dict = {} if self.dump_p2p else None
-        for start in starts:
+        for start, end in bounds:
             if reuse is not None:
                 chunk, reuse = reuse, None
             else:
-                chunk = p2p_chunk(start)
-            end = start + chunk.shape[0]
+                chunk = p2p_chunk(start, end)
             if p2p_dict is not None:
                 self._add_p2p_rows(p2p_dict, chunk, test_id_list[start:end], train_id_list)
             if min_val is not None:
