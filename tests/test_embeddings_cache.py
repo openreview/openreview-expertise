@@ -159,7 +159,6 @@ def test_get_embeddings_returns_float32_arrays_from_double_lists(tmp_path):
     for lists of Python floats). The reader must return compact float32 numpy
     arrays with the same values, and None for a null embedding (which embed()
     treats as a cache miss and recomputes)."""
-    from expertise.embeddings_cache import GlobalEmbeddingsCache
     rng = np.random.default_rng(seed=0)
     e1 = rng.standard_normal(768).astype(np.float32)
     e2 = rng.standard_normal(768).astype(np.float32)
@@ -197,11 +196,18 @@ def test_embeddings_to_arrays_handles_chunks_slices_and_nulls():
     assert all(a.dtype == np.float32 for a in arrays if a is not None)
 
 
+def test_embeddings_to_arrays_rejects_non_list_columns():
+    from expertise.embeddings_cache import _embeddings_to_arrays
+    fixed = pa.array([[1.0, 2.0]], pa.list_(pa.float64(), 2))
+
+    with pytest.raises(TypeError, match="fixed_size_list"):
+        _embeddings_to_arrays(pa.chunked_array([fixed]))
+
+
 def test_append_writes_double_lists_that_read_back_exactly(tmp_path):
     """New embeddings are float32 numpy arrays (or lists). The cache writer
     must store them as list<double>, the type existing cache files have, so
     the dataset keeps a single schema, and the values must read back exactly."""
-    from expertise.embeddings_cache import GlobalEmbeddingsCache
     from expertise.execute_pipeline import _append_embeddings_to_global_cache
     rng = np.random.default_rng(seed=1)
     specter_p1 = rng.standard_normal(768).astype(np.float32)
@@ -246,7 +252,6 @@ def test_streamed_scan_keeps_latest_embedding_across_batches(tmp_path):
     """The cache is scanned in record batches. A paper cached more than once
     (by different jobs) must still resolve to its latest embedding when the
     copies land in different batches, and stale copies must still be dropped."""
-    from expertise.embeddings_cache import GlobalEmbeddingsCache
     rows = [
         {"paper_id": "p1", "embedding": [0.1], "model": "specter", "year_month": "2024-01", "embedding_date": 1705276800000, "job_id": "old"},
         {"paper_id": "p2", "embedding": [0.2], "model": "specter", "year_month": "2024-01", "embedding_date": 1705276800000, "job_id": "old"},
@@ -269,7 +274,6 @@ def test_streamed_scan_keeps_latest_embedding_across_batches(tmp_path):
 def test_scan_failure_midway_returns_empty():
     """A read error part-way through the scan is treated like an unreadable
     cache (no cached embeddings), as it was when the scan was one to_table()."""
-    from expertise.embeddings_cache import GlobalEmbeddingsCache
 
     def failing_batches(**kwargs):
         yield pa.record_batch({

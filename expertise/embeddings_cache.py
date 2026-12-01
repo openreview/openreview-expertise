@@ -22,7 +22,7 @@ def _embeddings_to_arrays(column):
     """
     array = column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column
     if not (pa.types.is_list(array.type) or pa.types.is_large_list(array.type)):
-        return [None if emb is None else np.asarray(emb, dtype=np.float32) for emb in array.to_pylist()]
+        raise TypeError(f"Expected a list column of embeddings, got {array.type}")
     # flatten() and list_value_length() both respect slicing and skip null
     # rows, so cumulative lengths index straight into the flattened values.
     lengths = pc.list_value_length(array).fill_null(0).to_numpy()
@@ -40,7 +40,7 @@ class GlobalEmbeddingsCache:
     Expected layout:
         gs://<bucket>/<prefix>/model=<model>/year_month=<YYYY-MM>/job_id=<job_id>/*.parquet
 
-    Schema columns: paper_id (string), embedding (list<float>), embedding_date (timestamp[ms]), model, year_month, job_id
+    Schema columns: paper_id (string), embedding (list<double>), embedding_date (timestamp[ms]), model, year_month, job_id
     """
 
     # Scan settings. Lower read-ahead than pyarrow's default (4 files, 16
@@ -65,7 +65,7 @@ class GlobalEmbeddingsCache:
         return self._dataset
 
     def get_embeddings_for_models(self, paper_ids: List[str], model_names: List[str],
-                                    paper_mdates: Dict[str, str] = None) -> Dict[str, Dict[str, List[float]]]:
+                                    paper_mdates: Dict[str, str] = None) -> Dict[str, Dict[str, np.ndarray]]:
         """
         Retrieve embeddings for the given paper_ids across multiple models in a
         single dataset scan. If paper_mdates is provided, only return embeddings
@@ -80,11 +80,9 @@ class GlobalEmbeddingsCache:
 
         unique_pids = list(set(paper_ids))
 
-        # Stream the scan instead of materializing every matching row at once:
-        # the cache stores list<double>, so a whole-table read held all matched
-        # embeddings in float64 plus filtered copies. Each batch is reduced to
-        # float32 arrays and dropped as soon as it is processed. Batches arrive
-        # in dataset order, so the latest-wins dedupe below behaves as before.
+        # Streamed so only one batch of list<double> embeddings is decoded at a
+        # time; each is reduced to float32 arrays and dropped. Batches arrive
+        # in dataset order, which the latest-wins dedupe relies on.
         try:
             dataset = self._get_dataset()
             batches = dataset.to_batches(
@@ -102,8 +100,8 @@ class GlobalEmbeddingsCache:
 
         best = {model_name: {} for model_name in model_names}
         while True:
-            # A failed read anywhere in the scan means no cache, as before;
-            # errors while processing a batch are not swallowed.
+            # A failed read anywhere in the scan is a cache miss; errors while
+            # processing a batch are not swallowed.
             try:
                 batch = next(batches)
             except StopIteration:
@@ -149,7 +147,7 @@ class GlobalEmbeddingsCache:
                         model_best[pid] = (None if emb is None else emb.copy(), edate)
 
     def get_embeddings(self, paper_ids: List[str], model_name: str,
-                       paper_mdates: Dict[str, str] = None) -> Dict[str, List[float]]:
+                       paper_mdates: Dict[str, str] = None) -> Dict[str, np.ndarray]:
         """
         Retrieve embeddings for the given paper_ids from the global cache.
 

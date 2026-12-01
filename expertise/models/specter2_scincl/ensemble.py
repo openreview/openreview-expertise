@@ -81,10 +81,8 @@ class EnsembleModel:
             matrix_path=None,
         )
 
-        # Matrix-level merge replaces the per-tuple merge that previously
-        # iterated ~175M (test, reviewer) pairs in Python. It pairs the two
-        # matrices position by position, so their rows and columns must name
-        # the same papers/reviewers in the same order.
+        # The merge pairs the two matrices position by position, so their rows
+        # and columns must name the same papers/reviewers in the same order.
         print("EnsembleModel: matrix-level merge...", flush=True)
         self._check_same_layout()
         # Both component matrices are scaled and merged in place, then

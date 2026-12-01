@@ -168,7 +168,7 @@ def test_sparse_scores(tmp_path, create_smfr):
 
 
 def test_legacy_specter_accepts_numpy_cached_embeddings(tmp_path):
-    """The global cache now returns float32 numpy arrays, and the legacy SPECTER
+    """The global cache returns float32 numpy arrays, and the legacy SPECTER
     predictor reads the same cache. It must write the same JSON and compute the
     same scores whether the cached embeddings are numpy arrays or lists."""
     from expertise.models.multifacet_recommender.specter import SpecterPredictor

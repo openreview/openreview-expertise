@@ -1571,9 +1571,9 @@ def test_ensemble_merge_rejects_mismatched_layouts():
 
 
 def test_load_emb_dict_accepts_numpy_arrays_and_lists(tmp_path):
-    """Embeddings now arrive as float32 numpy arrays (model output and the
-    global cache) or as lists (JSON files). Loading must give exactly the
-    tensor that torch.tensor(list_of_lists) used to give."""
+    """Embeddings arrive as float32 numpy arrays (model output and the global
+    cache) or as lists (JSON files). Loading must give exactly the tensor
+    that torch.tensor(list_of_lists) gives."""
     predictor = _make_predictor(tmp_path, average_score=False, max_score=True)
     rng = np.random.default_rng(seed=1)
     as_list = rng.standard_normal(768).tolist()  # float64 values: exercises the float32 rounding
@@ -1591,7 +1591,7 @@ def test_load_emb_dict_accepts_numpy_arrays_and_lists(tmp_path):
 
 def test_embed_writes_numpy_embeddings_as_json_lists(tmp_path):
     """embed() keeps embeddings as numpy arrays in memory but must write the
-    same JSON lines as before (when they were lists of Python floats)."""
+    same JSON lines as for lists of Python floats."""
     predictor = _make_predictor(tmp_path, average_score=False, max_score=True)
     as_array = np.random.default_rng(seed=2).standard_normal(768).astype(np.float32)
     as_list = [0.25] * 768

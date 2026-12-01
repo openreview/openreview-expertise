@@ -7,10 +7,10 @@ import torch
 
 EMBEDDING_DIM = 768
 
-# Upper bound, in bytes, on the [submissions x publications] block of
-# paper-to-paper similarity rows built at once while scoring. The full submissions x publications matrix of a large job
-# (35k x 500k float32 = 70GB) does not fit in the pipeline machine's RAM, so
-# scoring walks the submissions in row chunks that stay under this size.
+# Upper bound, in bytes, on the block of paper-to-paper similarity rows built
+# at once while scoring. The full submissions x publications matrix of a large
+# job (35k x 500k float32 = 70GB) does not fit in the pipeline machine's RAM,
+# so scoring walks the submissions in row chunks that stay under this size.
 SCORE_CHUNK_BYTES = 2 * 1024 ** 3
 
 
@@ -36,7 +36,7 @@ class Predictor:
     # the model name used in log lines.
     metadata_prefix = None
     display_name = None
-    # Per-chunk memory budget for scoring; tests lower it to force many chunks.
+    # Per-chunk memory budget for scoring.
     score_chunk_bytes = SCORE_CHUNK_BYTES
 
     def _build_embedding_jsonl(self, paper, embedding):
@@ -135,8 +135,8 @@ class Predictor:
         `items` yields (paper_id, embedding) pairs; an embedding may be a list
         or a numpy array. Each one is converted to float32 on its own and the
         rows are stacked once, so the whole set never exists as nested Python
-        lists. Zero-length
-        embeddings are scored as zero vectors and reported in bad_id_set.
+        lists. Zero-length embeddings are scored as zero vectors and reported
+        in bad_id_set.
         """
         id_list = []
         rows = []
