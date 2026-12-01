@@ -38,6 +38,9 @@ batch-size: 16
 silent
 """
 class Specter2Predictor(Predictor):
+    metadata_prefix = 'specter'
+    display_name = 'SPECTER2'
+
     def __init__(self, specter_dir, work_dir, average_score=False, max_score=True, batch_size=16, use_cuda=True,
                  sparse_value=None, use_redis=False, dump_p2p=False, compute_paper_paper=False, percentile_select=None, venue_specific_weights=None,
                  normalize_scores=True, specter2_hf_dir=None, specter2_adapter_dir=None):
@@ -115,11 +118,14 @@ class Specter2Predictor(Predictor):
         # take the first token in the batch as the embedding
         embeddings = output.last_hidden_state[:, 0, :]
 
-        for paper, embedding in zip(batch_data, embeddings):
+        # Keep each embedding as its own float32 array (~3KB) rather than a
+        # list of Python floats (~25KB). The copy stops the row from pinning
+        # the batch's hidden-state buffer.
+        for paper, embedding in zip(batch_data, embeddings.detach().cpu().numpy()):
             paper = paper[1]
             out.append({
                 'paper_id': paper['paper_id'],
-                'embedding': embedding.detach().cpu().numpy().tolist()
+                'embedding': embedding.copy()
             })
 
         # clean up batch data
@@ -187,145 +193,6 @@ class Specter2Predictor(Predictor):
         with open(os.path.join(self.work_dir, "specter_submission_paper_ids.txt"), 'w') as f_out:
             f_out.write('\n'.join(paper_ids_list)+'\n')
 
-
-    def all_scores(self, publications_path=None, submissions_path=None, matrix_path=None, p2p_path=None):
-        train_paper_id_to_weight = None
-        if self.venue_specific_weights:
-            metadata_file = os.path.join(self.work_dir, "specter_reviewer_paper_data.json")
-            with open(metadata_file) as f:
-                train_paper_id_to_weight = {
-                    pid: paper.get('weight', 1.0)
-                    for pid, paper in json.load(f).items()
-                }
-
-        if self.publication_embeddings:
-            paper_emb_train, train_id_list, train_bad_id_set, train_weight_tensor = self._load_emb_dict(self.publication_embeddings, paper_id_to_weight=train_paper_id_to_weight)
-        else:
-            with open(publications_path) as f_in:
-                paper_emb_train, train_id_list, train_bad_id_set, train_weight_tensor = self._load_emb_file(f_in, paper_id_to_weight=train_paper_id_to_weight)
-        paper_num_train = len(train_id_list)
-
-        paper_id2train_idx = {}
-        for idx, paper_id in enumerate(train_id_list):
-            paper_id2train_idx[paper_id] = idx
-
-        if self.submission_embeddings:
-            paper_emb_test, test_id_list, test_bad_id_set, _ = self._load_emb_dict(self.submission_embeddings)
-        else:
-            with open(submissions_path) as f_in:
-                paper_emb_test, test_id_list, test_bad_id_set, _ = self._load_emb_file(f_in)
-        paper_num_test = len(test_id_list)
-
-        print('Computing all scores...')
-        p2p_aff = paper_emb_test @ paper_emb_train.T
-
-        # Note: Venue-specific weights are now applied per-reviewer in the scoring loop below
-
-        if self.dump_p2p:
-            print('Dumping paper-to-paper scores...', flush=True)
-            p2p_dict = {}
-            for i in range(paper_num_test):
-                p2p_dict[test_id_list[i]] = {}
-                for j in range(paper_num_train):
-                    p2p_dict[test_id_list[i]][train_id_list[j]] = float(p2p_aff[i, j])
-            with open(p2p_path, 'w') as f:
-                json.dump(p2p_dict, f, indent=4)
-        
-        # Normalize all scores in-place to avoid allocating a second full
-        # paper_num_test x paper_num_train tensor (would double peak memory).
-        if self.normalize_scores:
-            print("Normalizing scores...")
-            min_val = p2p_aff.min()
-            max_val = p2p_aff.max()
-            if max_val - min_val == 0:
-                p2p_aff.clamp_(0.0, 1.0)
-            else:
-                p2p_aff.sub_(min_val).div_(max_val - min_val)
-        else:
-            print("Skipping normalization of scores...")
-        p2p_aff_norm = p2p_aff
-
-        print("Computing specter per-reviewer scores...", flush=True)
-        if self.compute_paper_paper:
-            # Paper-paper similarity: matrix IS the full p2p_aff_norm.
-            # Column ids are train paper ids (not reviewer ids).
-            # TODO: at very large scale (e.g. 35k x 500k = ~70GB) this tensor
-            # won't fit in memory for torch.save; needs chunked save.
-            self.scores_matrix = p2p_aff_norm
-            self.test_id_list = test_id_list
-            self.reviewer_ids = train_id_list
-        else:
-            score_vectors = []
-            reviewer_ids = []
-            for reviewer_id, train_note_id_list in self.pub_author_ids_to_note_id.items():
-                if len(train_note_id_list) == 0:
-                    continue
-                train_paper_idx = []
-                for paper_id in train_note_id_list:
-                    if paper_id not in train_bad_id_set:
-                        train_paper_idx.append(paper_id2train_idx[paper_id])
-                if not train_paper_idx:
-                    # Every publication for this reviewer had a bad embedding
-                    # (length 0, added to train_bad_id_set in load_emb_file).
-                    # Slicing with an empty column index gives a [num_test, 0]
-                    # tensor, which would crash .max(dim=1) / torch.quantile
-                    # and produce NaNs from .mean(dim=1). Skip the reviewer
-                    # consistently with the "no publications" case above —
-                    # they won't appear in self.reviewer_ids.
-                    continue
-                train_paper_aff_j = p2p_aff_norm[:, train_paper_idx]
-
-                # Apply venue-specific weights per reviewer
-                if self.venue_specific_weights:
-                    train_weight_j = train_weight_tensor[train_paper_idx]
-                    # Logit-space transformation preserves bounds and probability mass
-                    epsilon = 1e-8 ## Numerical stability
-                    logits = torch.logit(train_paper_aff_j, eps=epsilon)
-                    weighted_logits = logits + torch.log(torch.clamp(train_weight_j, min=epsilon)).unsqueeze(0)
-                    train_paper_aff_j = torch.sigmoid(weighted_logits)
-
-                if self.percentile_select is not None:
-                    # Select score based on percentile
-                    # q=1.0 (percentile_select=100) -> max score
-                    # q=0.5 (percentile_select=50) -> median score
-                    # q=0.0 (percentile_select=0) -> min score
-                    q = self.percentile_select / 100.0
-                    q = max(0.0, min(1.0, q))
-                    all_paper_aff = torch.quantile(train_paper_aff_j, q, dim=1, interpolation='linear')
-                elif self.average_score:
-                    all_paper_aff = train_paper_aff_j.mean(dim=1)
-                elif self.max_score:
-                    all_paper_aff = train_paper_aff_j.max(dim=1)[0]
-
-                score_vectors.append(all_paper_aff)
-                reviewer_ids.append(reviewer_id)
-
-            if score_vectors:
-                self.scores_matrix = torch.stack(score_vectors, dim=1)  # [num_test, num_reviewers]
-            else:
-                # No eligible reviewers (every train_note_id_list empty or all
-                # publications dropped via bad_id_set). Match the pre-refactor
-                # behavior: produce a 0-column matrix and empty reviewer list
-                # so downstream sparse generation / merging / CSV emission
-                # all see a well-formed but empty result instead of crashing.
-                self.scores_matrix = torch.empty((paper_num_test, 0), dtype=p2p_aff_norm.dtype)
-            self.test_id_list = test_id_list
-            self.reviewer_ids = reviewer_ids
-
-        # Round once, vectorized — matches the previous per-row round(..., 4).
-        self.scores_matrix = (self.scores_matrix * 10000).round() / 10000
-        print(f"Computed preliminary scores for SPECTER2.", flush=True)
-
-        if matrix_path:
-            print(f"Saving SPECTER2 scores matrix to {matrix_path}...", flush=True)
-            torch.save({
-                'scores': self.scores_matrix,
-                'test_ids': self.test_id_list,
-                'reviewer_ids': self.reviewer_ids,
-            }, matrix_path)
-
-        print("Done computing specter scores.", flush=True)
-        return self.scores_matrix
 
     def _remove_keys_from_cache(self, key):
         if self.redis:

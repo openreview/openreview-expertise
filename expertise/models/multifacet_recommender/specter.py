@@ -11,6 +11,7 @@ from typing import Optional
 import redisai
 import numpy as np
 from transformers import AutoTokenizer, AutoModel
+from expertise.models.specter2_scincl.predictor import embedding_to_list
 
 from collections import defaultdict
 import json
@@ -198,7 +199,7 @@ class SpecterPredictor:
         if output_path:
             with open(output_path, 'w') as f:
                 for pid, emb in embeddings.items():
-                    f.write(json.dumps({'paper_id': pid, 'embedding': emb}) + '\n')
+                    f.write(json.dumps({'paper_id': pid, 'embedding': embedding_to_list(emb)}) + '\n')
         return embeddings
 
     def all_scores(self, publications_path=None, submissions_path=None, scores_path=None):
@@ -236,8 +237,10 @@ class SpecterPredictor:
                     paper_emb = [0] * paper_emb_size_default
                     bad_id_set.add(paper_id)
                 id_list.append(paper_id)
-                emb_list.append(paper_emb)
-            emb_tensor = torch.tensor(emb_list, device=torch.device('cpu'))
+                # Embeddings may be lists or (from the cache) float32 numpy
+                # arrays; torch.tensor() on a list of arrays is extremely slow.
+                emb_list.append(np.asarray(paper_emb, dtype=np.float32))
+            emb_tensor = torch.from_numpy(np.stack(emb_list))
             emb_tensor = emb_tensor / (emb_tensor.norm(dim=1, keepdim=True) + 0.000000000001)
             print(len(bad_id_set))
             return emb_tensor, id_list, bad_id_set

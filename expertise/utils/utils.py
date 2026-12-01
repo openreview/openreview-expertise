@@ -530,14 +530,21 @@ def generate_sparse_scores_from_matrix(scores_matrix, test_id_list, reviewer_ids
     # Top-K submissions per reviewer (along rows).
     _, top_test_per_rev = torch.topk(scores_matrix, k=k_rows, dim=0)    # [k_rows, n_rev]
 
-    # Build (test_idx, rev_idx) pairs from both views, vectorized.
+    # Build (test_idx, rev_idx) pairs from both views, vectorized, and dedupe
+    # them. Each pair is encoded as one int64 key, test_idx * n_rev + rev_idx,
+    # so a 1-D torch.unique can do the dedupe: its sorted keys are in the same
+    # (test_idx, rev_idx) lexicographic order that torch.unique(pairs, dim=0)
+    # gave, without that call's temporaries (~10GB and ~30s for the 34M pairs
+    # of a 35k x 50k matrix at k=400).
     test_ar = torch.arange(n_test).unsqueeze(1).expand(-1, k_cols).flatten()
-    pairs_a = torch.stack([test_ar, top_rev_per_test.flatten()], dim=1)
+    keys_a = test_ar * n_rev + top_rev_per_test.flatten()
 
     rev_ar = torch.arange(n_rev).unsqueeze(0).expand(k_rows, -1).flatten()
-    pairs_b = torch.stack([top_test_per_rev.flatten(), rev_ar], dim=1)
+    keys_b = top_test_per_rev.flatten() * n_rev + rev_ar
 
-    all_pairs = torch.unique(torch.cat([pairs_a, pairs_b], dim=0), dim=0)
+    keys = torch.unique(torch.cat([keys_a, keys_b]))
+    all_pairs = torch.stack([keys // n_rev, keys % n_rev], dim=1)
+    del keys, keys_a, keys_b
 
     # Bulk score lookup; kept as a tensor (calling .tolist() on ~16M floats
     # at production scale would materialize >1GB of boxed Python objects).
