@@ -1710,3 +1710,34 @@ def test_ensemble_scores_do_not_depend_on_cache_coverage(tmp_path):
         # SPECTER2 has S3 and P4 cached, SciNCL has S1 cached: different coverage per model.
         partly_cached = run(tmp_path / f"cached_{label}", ["S3", "P4"], ["S1"], paper_paper)
         assert partly_cached == uncached, label
+
+
+def test_scoring_keeps_one_similarity_block_alive(tmp_path):
+    """Only one [rows, publications] similarity block may exist at a time.
+    Each block must be freed before the next one is computed, in both the
+    min/max pass and the scoring pass (and across the switch between them),
+    or the memory bound doubles."""
+    import weakref
+    rng = np.random.default_rng(seed=11)
+    archive_dir, sub_dir, pub_path, sub_path, _, _ = _write_random_scoring_inputs(
+        tmp_path, rng, num_papers=20, num_reviewers=6, num_submissions=5
+    )
+    predictor = _make_predictor(tmp_path / "work", average_score=False, max_score=True)
+    predictor.normalize_scores = True
+    predictor.score_chunk_bytes = 1  # one submission per block
+    predictor.set_archives_dataset(ArchivesDataset(archives_path=archive_dir))
+    predictor.set_submissions_dataset(SubmissionsDataset(submissions_path=sub_dir))
+
+    blocks = []
+    real_p2p_chunk = predictor._p2p_chunk
+
+    def tracking_p2p_chunk(*args):
+        still_alive = [i for i, ref in enumerate(blocks) if ref() is not None]
+        assert not still_alive, f"blocks {still_alive} still alive when computing block {len(blocks)}"
+        block = real_p2p_chunk(*args)
+        blocks.append(weakref.ref(block))
+        return block
+
+    predictor._p2p_chunk = tracking_p2p_chunk
+    predictor.all_scores(publications_path=pub_path, submissions_path=sub_path)
+    assert len(blocks) == 2 * 5  # min/max pass + scoring pass

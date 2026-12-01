@@ -17,7 +17,8 @@ def _embeddings_to_arrays(column):
 
     Avoids to_pydict()/to_pylist(), which box every value as a Python float
     (~25KB per 768-dim embedding instead of ~3KB). The rows are views into a
-    single float32 buffer; null rows come back as None.
+    single float32 buffer (callers copy the ones they keep); null rows come
+    back as None.
     """
     array = column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column
     if not (pa.types.is_list(array.type) or pa.types.is_large_list(array.type)):
@@ -141,7 +142,11 @@ class GlobalEmbeddingsCache:
                 embeddings = _embeddings_to_arrays(model_table["embedding"])
                 for pid, emb, edate in zip(paper_ids, embeddings, embedding_dates):
                     if pid not in model_best or edate > model_best[pid][1]:
-                        model_best[pid] = (emb, edate)
+                        # `emb` is a view into this batch's buffer. Keep a copy
+                        # (~3KB) so the batch buffer can be freed even when
+                        # some of its rows are later replaced by newer
+                        # duplicates from other jobs.
+                        model_best[pid] = (None if emb is None else emb.copy(), edate)
 
     def get_embeddings(self, paper_ids: List[str], model_name: str,
                        paper_mdates: Dict[str, str] = None) -> Dict[str, List[float]]:

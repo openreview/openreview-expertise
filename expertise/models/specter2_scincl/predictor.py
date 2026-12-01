@@ -251,7 +251,7 @@ class Predictor:
         print(f"Scoring {num_test} submissions x {num_train} publications in {len(starts)} chunk(s) of up to {rows} submissions", flush=True)
 
         def p2p_chunk(start):
-            return paper_emb_test[start:start + rows] @ paper_emb_train.T
+            return self._p2p_chunk(paper_emb_test, paper_emb_train, start, rows)
 
         min_val = max_val = None
         reuse = None
@@ -261,13 +261,15 @@ class Predictor:
             print("Normalizing scores...")
             for start in starts:
                 chunk = p2p_chunk(start)
-                if chunk.numel() == 0:
-                    continue
-                chunk_min, chunk_max = torch.aminmax(chunk)
-                min_val = chunk_min if min_val is None else torch.minimum(min_val, chunk_min)
-                max_val = chunk_max if max_val is None else torch.maximum(max_val, chunk_max)
-            if len(starts) == 1:
-                reuse = chunk  # single chunk: no need to compute it twice
+                if chunk.numel():
+                    chunk_min, chunk_max = torch.aminmax(chunk)
+                    min_val = chunk_min if min_val is None else torch.minimum(min_val, chunk_min)
+                    max_val = chunk_max if max_val is None else torch.maximum(max_val, chunk_max)
+                if len(starts) == 1:
+                    reuse = chunk  # single chunk: no need to compute it twice
+                # Free each block before the next one is allocated, so only one
+                # similarity block exists at a time.
+                del chunk
         else:
             print("Skipping normalization of scores...")
 
@@ -276,7 +278,10 @@ class Predictor:
         scores = torch.empty((num_test, len(columns)), dtype=paper_emb_train.dtype)
         p2p_dict = {} if self.dump_p2p else None
         for start in starts:
-            chunk = reuse if reuse is not None else p2p_chunk(start)
+            if reuse is not None:
+                chunk, reuse = reuse, None
+            else:
+                chunk = p2p_chunk(start)
             end = start + chunk.shape[0]
             if p2p_dict is not None:
                 self._add_p2p_rows(p2p_dict, chunk, test_id_list[start:end], train_id_list)
@@ -285,14 +290,17 @@ class Predictor:
             for cols, paper_idx, log_weights in groups:
                 # Score a whole group of reviewers at once: gather their papers
                 # into a [rows, reviewers, papers] block and reduce over papers.
-                # Sub-batch the reviewers so that block stays within budget.
+                # Sub-batch the reviewers so the block stays within a quarter
+                # of the chunk budget; it is reduced right away, so smaller
+                # blocks cost little time and keep it well below the chunk.
                 per_reviewer = chunk.shape[0] * paper_idx.shape[1] * chunk.element_size()
-                step = chunk_rows(per_reviewer, self.score_chunk_bytes)
+                step = chunk_rows(per_reviewer, self.score_chunk_bytes // 4)
                 for g in range(0, len(cols), step):
-                    paper_aff = chunk[:, paper_idx[g:g + step]]
+                    paper_aff = chunk[:, paper_idx[g:g + step]]  # advanced indexing: a copy
                     if log_weights is not None:
-                        # Logit-space transformation preserves bounds and probability mass
-                        paper_aff = torch.sigmoid(torch.logit(paper_aff, eps=1e-8) + log_weights[g:g + step])
+                        # Logit-space transformation preserves bounds and probability mass.
+                        # In place on the gathered copy, so no extra blocks are allocated.
+                        paper_aff.logit_(eps=1e-8).add_(log_weights[g:g + step]).sigmoid_()
                     scores[start:end, cols[g:g + step]] = self._reduce(paper_aff)
                     del paper_aff
             del chunk
@@ -302,6 +310,11 @@ class Predictor:
         self.scores_matrix = scores
         self.test_id_list = test_id_list
         self.reviewer_ids = [reviewer_id for reviewer_id, _, _ in columns]
+
+    @staticmethod
+    def _p2p_chunk(paper_emb_test, paper_emb_train, start, rows):
+        """Similarity block of submissions [start, start + rows) against every publication."""
+        return paper_emb_test[start:start + rows] @ paper_emb_train.T
 
     def _reviewer_columns(self, train_id_list, train_bad_id_set, train_weight_tensor):
         """List of (reviewer_id, publication column indices, log-weights or None) per scored reviewer."""

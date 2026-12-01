@@ -180,6 +180,8 @@ def test_get_embeddings_returns_float32_arrays_from_double_lists(tmp_path):
     for pid, expected in (("p1", e1), ("p2", e2)):
         assert isinstance(result[pid], np.ndarray)
         assert result[pid].dtype == np.float32 and result[pid].shape == (768,)
+        # Owns its memory, so the scanned batch buffer it came from can be freed.
+        assert result[pid].base is None
         np.testing.assert_array_equal(result[pid], expected)
     assert result["p3"] is None
 
