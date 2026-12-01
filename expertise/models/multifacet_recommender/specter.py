@@ -11,6 +11,7 @@ from typing import Optional
 import redisai
 import numpy as np
 from transformers import AutoTokenizer, AutoModel
+from expertise.models.specter2_scincl.predictor import embedding_to_list
 
 from collections import defaultdict
 import json
@@ -198,9 +199,7 @@ class SpecterPredictor:
         if output_path:
             with open(output_path, 'w') as f:
                 for pid, emb in embeddings.items():
-                    # Cached embeddings arrive as float32 numpy arrays.
-                    emb = emb.tolist() if isinstance(emb, np.ndarray) else emb
-                    f.write(json.dumps({'paper_id': pid, 'embedding': emb}) + '\n')
+                    f.write(json.dumps({'paper_id': pid, 'embedding': embedding_to_list(emb)}) + '\n')
         return embeddings
 
     def all_scores(self, publications_path=None, submissions_path=None, scores_path=None):

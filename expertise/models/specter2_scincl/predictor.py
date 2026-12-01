@@ -7,9 +7,8 @@ import torch
 
 EMBEDDING_DIM = 768
 
-# Upper bound, in bytes, on any [submissions x N] block built while scoring:
-# the paper-to-paper similarity rows in all_scores() and the merge temporaries
-# in EnsembleModel. The full submissions x publications matrix of a large job
+# Upper bound, in bytes, on the [submissions x publications] block of
+# paper-to-paper similarity rows built at once while scoring. The full submissions x publications matrix of a large job
 # (35k x 500k float32 = 70GB) does not fit in the pipeline machine's RAM, so
 # scoring walks the submissions in row chunks that stay under this size.
 SCORE_CHUNK_BYTES = 2 * 1024 ** 3
@@ -124,11 +123,8 @@ class Predictor:
         return lookup, jsonl_lines
 
     def _load_emb_file(self, emb_file, paper_id_to_weight=None):
-        def _items():
-            for line in emb_file:
-                paper_data = json.loads(line.rstrip())
-                yield paper_data['paper_id'], paper_data['embedding']
-        return self._stack_embeddings(_items(), paper_id_to_weight=paper_id_to_weight)
+        items = ((paper['paper_id'], paper['embedding']) for paper in map(json.loads, emb_file))
+        return self._stack_embeddings(items, paper_id_to_weight=paper_id_to_weight)
 
     def _load_emb_dict(self, emb_dict, paper_id_to_weight=None):
         return self._stack_embeddings(emb_dict.items(), paper_id_to_weight=paper_id_to_weight)
@@ -139,7 +135,7 @@ class Predictor:
         `items` yields (paper_id, embedding) pairs; an embedding may be a list
         or a numpy array. Each one is converted to float32 on its own and the
         rows are stacked once, so the whole set never exists as nested Python
-        lists (which torch.tensor(list_of_lists) required). Zero-length
+        lists. Zero-length
         embeddings are scored as zero vectors and reported in bad_id_set.
         """
         id_list = []
@@ -197,7 +193,6 @@ class Predictor:
             self._reviewer_scores(paper_emb_test, paper_emb_train, test_id_list, train_id_list,
                                   train_bad_id_set, train_weight_tensor, p2p_path)
 
-        # Round once, vectorized and in place — matches the previous per-row round(..., 4).
         self.scores_matrix.mul_(10000).round_().div_(10000)
         print(f"Computed preliminary scores for {self.display_name}.", flush=True)
 
@@ -225,7 +220,7 @@ class Predictor:
             self._write_p2p(p2p_dict, p2p_path)
         if self.normalize_scores:
             print("Normalizing scores...")
-            self._normalize_(p2p_aff, p2p_aff.min(), p2p_aff.max())
+            self._normalize_(p2p_aff, *torch.aminmax(p2p_aff))
         else:
             print("Skipping normalization of scores...")
         self.scores_matrix = p2p_aff

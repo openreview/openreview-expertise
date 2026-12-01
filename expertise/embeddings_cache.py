@@ -87,7 +87,7 @@ class GlobalEmbeddingsCache:
         # in dataset order, so the latest-wins dedupe below behaves as before.
         try:
             dataset = self._get_dataset()
-            batches = iter(dataset.to_batches(
+            batches = dataset.to_batches(
                 columns=["paper_id", "embedding", "model", "embedding_date"],
                 filter=(
                     pc.field("model").isin(model_names)
@@ -96,7 +96,7 @@ class GlobalEmbeddingsCache:
                 batch_size=self.scan_batch_rows,
                 fragment_readahead=self.scan_fragment_readahead,
                 batch_readahead=self.scan_batch_readahead,
-            ))
+            )
         except Exception:
             return result
 

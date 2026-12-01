@@ -3,14 +3,10 @@ import torch
 
 from .specter import Specter2Predictor
 from .scincl import SciNCLPredictor
-from .predictor import SCORE_CHUNK_BYTES, chunk_rows
 from tqdm import tqdm
 
 
 class EnsembleModel:
-    # Per-chunk memory budget for the merge; tests lower it to force many chunks.
-    score_chunk_bytes = SCORE_CHUNK_BYTES
-
     def __init__(self, specter_dir, work_dir,
                  average_score=False, max_score=True, specter_batch_size=16, merge_alpha=0.5,
                  use_cuda=True, sparse_value=None, use_redis=False, compute_paper_paper=False, percentile_select=None, venue_specific_weights=None, normalize_scores=True,
@@ -91,20 +87,14 @@ class EnsembleModel:
         # the same papers/reviewers in the same order.
         print("EnsembleModel: matrix-level merge...", flush=True)
         self._check_same_layout()
-        # The merge is written into the SPECTER2 matrix and both component
-        # matrices are released afterwards, so at most two full score
-        # matrices are alive at once instead of three (SPECTER2, SciNCL and
-        # the merged copy). Row chunks keep the alpha-scaled temporaries small.
+        # Both component matrices are scaled and merged in place, then
+        # released, so no third full-size matrix is allocated. The separate
+        # mul_ calls keep the float ops of a*alpha + b*(1-alpha); add_'s alpha
+        # argument may fuse them and change rounding.
         merged = self.specter_predictor.scores_matrix
         scincl_m = self.scincl_predictor.scores_matrix
-        rows = chunk_rows(2 * merged.shape[1] * merged.element_size(), self.score_chunk_bytes)
-        for start in range(0, merged.shape[0], rows):
-            end = start + rows
-            torch.add(
-                merged[start:end] * self.merge_alpha,
-                scincl_m[start:end] * (1 - self.merge_alpha),
-                out=merged[start:end],
-            )
+        scincl_m.mul_(1 - self.merge_alpha)
+        merged.mul_(self.merge_alpha).add_(scincl_m)
         del scincl_m
         self.specter_predictor.scores_matrix = None
         self.scincl_predictor.scores_matrix = None
@@ -112,7 +102,6 @@ class EnsembleModel:
             merged.clamp_(0.0, 1.0)
         else:
             merged.clamp_(-1.0, 1.0)
-        # Round once, vectorized and in place — matches the previous per-row round(..., 4).
         merged.mul_(10000).round_().div_(10000)
 
         self.scores_matrix = merged

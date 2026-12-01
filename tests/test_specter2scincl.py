@@ -1521,9 +1521,8 @@ def test_chunked_scoring_matches_full_matrix(tmp_path, capsys, mode, avg, max_sc
 
 
 @pytest.mark.parametrize("normalize_scores,low", [(True, 0.0), (False, -1.0)])
-def test_ensemble_merge_in_chunks_matches_full_merge(normalize_scores, low):
-    """The ensemble merges the SPECTER2 and SciNCL matrices in row chunks, in
-    place, and then releases the component matrices, so at most two full
+def test_ensemble_merge_in_place_matches_full_merge(normalize_scores, low):
+    """The ensemble merges the SPECTER2 and SciNCL matrices in place, and then releases the component matrices, so at most two full
     matrices exist at once. It must give exactly what merging the whole
     matrices at once into a new tensor gives."""
     gen = torch.Generator().manual_seed(0)
@@ -1545,7 +1544,6 @@ def test_ensemble_merge_in_chunks_matches_full_merge(normalize_scores, low):
     )
     model.merge_alpha = alpha
     model.normalize_scores = normalize_scores
-    model.score_chunk_bytes = 1  # one row per chunk
 
     model.all_scores()
 
