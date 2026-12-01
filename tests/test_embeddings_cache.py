@@ -152,3 +152,131 @@ class TestGlobalEmbeddingsCache:
         # _dataset is None, so _get_dataset will try GCS and fail
         result = cache.get_embeddings(["p1"], "specter")
         assert result == {}
+
+
+def test_get_embeddings_returns_float32_arrays_from_double_lists(tmp_path):
+    """Cache files written by the pipeline store list<double> (pyarrow's type
+    for lists of Python floats). The reader must return compact float32 numpy
+    arrays with the same values, and None for a null embedding (which embed()
+    treats as a cache miss and recomputes)."""
+    from expertise.embeddings_cache import GlobalEmbeddingsCache
+    rng = np.random.default_rng(seed=0)
+    e1 = rng.standard_normal(768).astype(np.float32)
+    e2 = rng.standard_normal(768).astype(np.float32)
+    table = pa.table({
+        "paper_id": pa.array(["p1", "p2", "p3"], pa.string()),
+        "embedding": pa.array([e1.tolist(), e2.tolist(), None], pa.list_(pa.float64())),
+        "model": pa.array(["specter"] * 3, pa.string()),
+        "year_month": pa.array(["2024-01"] * 3, pa.string()),
+        "embedding_date": pa.array([1705276800000] * 3, pa.timestamp('ms')),
+        "job_id": pa.array(["test-job"] * 3, pa.string()),
+    })
+    dataset_path = _write_local_dataset(tmp_path, table)
+    cache = GlobalEmbeddingsCache(bucket_name="fake", cache_prefix="fake")
+    cache._dataset = pa.dataset.dataset(dataset_path, partitioning="hive")
+
+    result = cache.get_embeddings(["p1", "p2", "p3"], "specter")
+
+    for pid, expected in (("p1", e1), ("p2", e2)):
+        assert isinstance(result[pid], np.ndarray)
+        assert result[pid].dtype == np.float32 and result[pid].shape == (768,)
+        np.testing.assert_array_equal(result[pid], expected)
+    assert result["p3"] is None
+
+
+def test_embeddings_to_arrays_handles_chunks_slices_and_nulls():
+    from expertise.embeddings_cache import _embeddings_to_arrays
+    sliced = pa.array([[9.0], [1.0, 2.0]], pa.list_(pa.float64())).slice(1)
+    with_nulls = pa.array([None, [], [3.0, 4.0]], pa.list_(pa.float64()))
+
+    arrays = _embeddings_to_arrays(pa.chunked_array([sliced, with_nulls]))
+
+    assert [None if a is None else a.tolist() for a in arrays] == [[1.0, 2.0], None, [], [3.0, 4.0]]
+    assert all(a.dtype == np.float32 for a in arrays if a is not None)
+
+
+def test_append_writes_double_lists_that_read_back_exactly(tmp_path):
+    """New embeddings are float32 numpy arrays (or lists). The cache writer
+    must store them as list<double>, the type existing cache files have, so
+    the dataset keeps a single schema, and the values must read back exactly."""
+    from expertise.embeddings_cache import GlobalEmbeddingsCache
+    from expertise.execute_pipeline import _append_embeddings_to_global_cache
+    rng = np.random.default_rng(seed=1)
+    specter_p1 = rng.standard_normal(768).astype(np.float32)
+    specter_p2 = rng.standard_normal(768).astype(np.float32)
+    scincl_p1 = rng.standard_normal(768).astype(np.float32)
+    new_embeddings = {
+        "pub2vec_specter.jsonl": {"p1": specter_p1, "p2": specter_p2.tolist()},
+        "pub2vec_scincl.jsonl": {"p1": scincl_p1},
+    }
+    written = {}
+    bucket = MagicMock()
+    bucket.name = "fake-bucket"
+    cache_dir = tmp_path / "cache"
+    real_write_dataset = pa.dataset.write_dataset
+
+    def write_locally(table, path, **kwargs):
+        written["table"] = table
+        real_write_dataset(table, str(cache_dir), **kwargs)
+
+    # One row per group, so the test can see that row groups are bounded.
+    with patch("expertise.embeddings_cache.CACHE_ROWS_PER_GROUP", 1), \
+         patch("pyarrow.dataset.dataset", side_effect=FileNotFoundError("no cache yet")), \
+         patch("pyarrow.dataset.write_dataset", side_effect=write_locally):
+        _append_embeddings_to_global_cache(new_embeddings, "jobs/job-1", "job-1", bucket)
+
+    assert written["table"].schema.field("embedding").type == pa.list_(pa.float64())
+    files = sorted(cache_dir.rglob("*.parquet"))
+    assert files
+    for f in files:
+        metadata = pq.ParquetFile(f).metadata
+        assert metadata.num_row_groups == metadata.num_rows  # one row per group
+
+    cache = GlobalEmbeddingsCache(bucket_name="fake", cache_prefix="fake")
+    cache._dataset = pa.dataset.dataset(str(cache_dir), partitioning="hive")
+    result = cache.get_embeddings_for_models(["p1", "p2"], ["specter", "scincl"])
+    np.testing.assert_array_equal(result["specter"]["p1"], specter_p1)
+    np.testing.assert_array_equal(result["specter"]["p2"], specter_p2)
+    np.testing.assert_array_equal(result["scincl"]["p1"], scincl_p1)
+
+
+def test_streamed_scan_keeps_latest_embedding_across_batches(tmp_path):
+    """The cache is scanned in record batches. A paper cached more than once
+    (by different jobs) must still resolve to its latest embedding when the
+    copies land in different batches, and stale copies must still be dropped."""
+    from expertise.embeddings_cache import GlobalEmbeddingsCache
+    rows = [
+        {"paper_id": "p1", "embedding": [0.1], "model": "specter", "year_month": "2024-01", "embedding_date": 1705276800000, "job_id": "old"},
+        {"paper_id": "p2", "embedding": [0.2], "model": "specter", "year_month": "2024-01", "embedding_date": 1705276800000, "job_id": "old"},
+        {"paper_id": "p1", "embedding": [0.9], "model": "specter", "year_month": "2024-06", "embedding_date": 1718409600000, "job_id": "new"},
+        {"paper_id": "p3", "embedding": [0.3], "model": "specter", "year_month": "2024-01", "embedding_date": 1705276800000, "job_id": "old"},
+    ]
+    dataset_path = _write_local_dataset(tmp_path, _make_pq_table(rows))
+    cache = GlobalEmbeddingsCache(bucket_name="fake", cache_prefix="fake")
+    cache.scan_batch_rows = 1  # every row in its own batch
+    cache._dataset = pa.dataset.dataset(dataset_path, partitioning="hive")
+
+    # p3 was modified after it was cached, so its cached copy is stale.
+    result = cache.get_embeddings(["p1", "p2", "p3"], "specter", paper_mdates={"p3": 1717200000000})
+
+    assert result["p1"] == pytest.approx([0.9])
+    assert result["p2"] == pytest.approx([0.2])
+    assert "p3" not in result
+
+
+def test_scan_failure_midway_returns_empty():
+    """A read error part-way through the scan is treated like an unreadable
+    cache (no cached embeddings), as it was when the scan was one to_table()."""
+    from expertise.embeddings_cache import GlobalEmbeddingsCache
+
+    def failing_batches(**kwargs):
+        yield pa.record_batch({
+            "paper_id": ["p1"], "embedding": pa.array([[0.1]], pa.list_(pa.float64())),
+            "model": ["specter"], "embedding_date": pa.array([1705276800000], pa.timestamp('ms')),
+        })
+        raise OSError("connection reset")
+
+    cache = GlobalEmbeddingsCache(bucket_name="fake", cache_prefix="fake")
+    cache._dataset = MagicMock()
+    cache._dataset.to_batches.side_effect = failing_batches
+    assert cache.get_embeddings_for_models(["p1"], ["specter"]) == {"specter": {}}

@@ -198,6 +198,8 @@ class SpecterPredictor:
         if output_path:
             with open(output_path, 'w') as f:
                 for pid, emb in embeddings.items():
+                    # Cached embeddings arrive as float32 numpy arrays.
+                    emb = emb.tolist() if isinstance(emb, np.ndarray) else emb
                     f.write(json.dumps({'paper_id': pid, 'embedding': emb}) + '\n')
         return embeddings
 
@@ -236,8 +238,10 @@ class SpecterPredictor:
                     paper_emb = [0] * paper_emb_size_default
                     bad_id_set.add(paper_id)
                 id_list.append(paper_id)
-                emb_list.append(paper_emb)
-            emb_tensor = torch.tensor(emb_list, device=torch.device('cpu'))
+                # Embeddings may be lists or (from the cache) float32 numpy
+                # arrays; torch.tensor() on a list of arrays is extremely slow.
+                emb_list.append(np.asarray(paper_emb, dtype=np.float32))
+            emb_tensor = torch.from_numpy(np.stack(emb_list))
             emb_tensor = emb_tensor / (emb_tensor.norm(dim=1, keepdim=True) + 0.000000000001)
             print(len(bad_id_set))
             return emb_tensor, id_list, bad_id_set

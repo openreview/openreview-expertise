@@ -3,10 +3,14 @@ import torch
 
 from .specter import Specter2Predictor
 from .scincl import SciNCLPredictor
+from .predictor import SCORE_CHUNK_BYTES, chunk_rows
 from tqdm import tqdm
 
 
 class EnsembleModel:
+    # Per-chunk memory budget for the merge; tests lower it to force many chunks.
+    score_chunk_bytes = SCORE_CHUNK_BYTES
+
     def __init__(self, specter_dir, work_dir,
                  average_score=False, max_score=True, specter_batch_size=16, merge_alpha=0.5,
                  use_cuda=True, sparse_value=None, use_redis=False, compute_paper_paper=False, percentile_select=None, venue_specific_weights=None, normalize_scores=True,
@@ -82,19 +86,34 @@ class EnsembleModel:
         )
 
         # Matrix-level merge replaces the per-tuple merge that previously
-        # iterated ~175M (test, reviewer) pairs in Python. The two component
-        # matrices share row/col ordering because both predictors were fed
-        # the same archives/submissions datasets.
+        # iterated ~175M (test, reviewer) pairs in Python. It pairs the two
+        # matrices position by position, so their rows and columns must name
+        # the same papers/reviewers in the same order.
         print("EnsembleModel: matrix-level merge...", flush=True)
-        specter_m = self.specter_predictor.scores_matrix
+        self._check_same_layout()
+        # The merge is written into the SPECTER2 matrix and both component
+        # matrices are released afterwards, so at most two full score
+        # matrices are alive at once instead of three (SPECTER2, SciNCL and
+        # the merged copy). Row chunks keep the alpha-scaled temporaries small.
+        merged = self.specter_predictor.scores_matrix
         scincl_m = self.scincl_predictor.scores_matrix
-        merged = specter_m * self.merge_alpha + scincl_m * (1 - self.merge_alpha)
+        rows = chunk_rows(2 * merged.shape[1] * merged.element_size(), self.score_chunk_bytes)
+        for start in range(0, merged.shape[0], rows):
+            end = start + rows
+            torch.add(
+                merged[start:end] * self.merge_alpha,
+                scincl_m[start:end] * (1 - self.merge_alpha),
+                out=merged[start:end],
+            )
+        del scincl_m
+        self.specter_predictor.scores_matrix = None
+        self.scincl_predictor.scores_matrix = None
         if self.normalize_scores:
-            merged = torch.clamp(merged, 0.0, 1.0)
+            merged.clamp_(0.0, 1.0)
         else:
-            merged = torch.clamp(merged, -1.0, 1.0)
-        # Round once, vectorized — matches the previous per-row round(..., 4).
-        merged = (merged * 10000).round() / 10000
+            merged.clamp_(-1.0, 1.0)
+        # Round once, vectorized and in place — matches the previous per-row round(..., 4).
+        merged.mul_(10000).round_().div_(10000)
 
         self.scores_matrix = merged
         self.test_id_list = self.specter_predictor.test_id_list
@@ -109,3 +128,14 @@ class EnsembleModel:
             }, matrix_path)
 
         return self.scores_matrix
+
+    def _check_same_layout(self):
+        """Fail loudly rather than merge scores of different papers/reviewers."""
+        specter, scincl = self.specter_predictor, self.scincl_predictor
+        for what, a, b in (("submission (row)", specter.test_id_list, scincl.test_id_list),
+                           ("reviewer/paper (column)", specter.reviewer_ids, scincl.reviewer_ids)):
+            if list(a) != list(b):
+                raise ValueError(
+                    f"SPECTER2 and SciNCL scores have different {what} ids or order "
+                    f"({len(a)} vs {len(b)}); cannot merge them position by position."
+                )

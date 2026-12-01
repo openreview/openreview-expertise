@@ -1,5 +1,6 @@
 from unittest.mock import patch, MagicMock
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy
 import openreview
@@ -11,6 +12,7 @@ import math
 import os
 from expertise.dataset import ArchivesDataset, SubmissionsDataset
 from expertise.models import specter2_scincl
+from expertise.models.specter2_scincl.predictor import SCORE_CHUNK_BYTES
 import redisai
 from expertise.utils.utils import generate_sparse_scores_from_matrix
 
@@ -1276,11 +1278,12 @@ def test_reviewer_aggregation_skips_bad_embeddings(tmp_path):
         assert round(predictor.scores_matrix[0, col].item(), 4) == round(expected[0].item(), 4)
 
 
-def _reference_loop(pub_path, sub_path, reviewer_papers, mode="max", percentile=None, weights=None):
+def _reference_loop(pub_path, sub_path, reviewer_papers, mode="max", percentile=None, weights=None, normalize=False):
     """Compute reviewer scores with a plain Python loop over the p2p matrix.
 
     Replicates load_emb_file's L2-normalization and all_scores' reduction
-    exactly, using Python lists instead of vectorized ops.
+    exactly, using Python lists instead of vectorized ops. With normalize=True
+    the whole p2p matrix is min-max normalized at once, as normalize_scores does.
     """
     def _load_norm(path):
         ids, embs = [], []
@@ -1299,6 +1302,8 @@ def _reference_loop(pub_path, sub_path, reviewer_papers, mode="max", percentile=
     train_ids, train_embs = _load_norm(pub_path)
     test_ids, test_embs = _load_norm(sub_path)
     p2p = test_embs @ train_embs.T
+    if normalize:
+        p2p = (p2p - p2p.min()) / (p2p.max() - p2p.min())
 
     train_id_to_idx = {pid: i for i, pid in enumerate(train_ids)}
     results = {}
@@ -1411,3 +1416,297 @@ def test_scale_matches_reference_loop(tmp_path, mode, avg, max_score, percentile
         col = predictor.reviewer_ids.index(rev_id)
         for row in range(num_submissions):
             assert round(predictor.scores_matrix[row, col].item(), 4) == round(expected[row].item(), 4)
+
+
+def _write_random_scoring_inputs(tmp_path, rng, num_papers, num_reviewers, num_submissions, weights=False):
+    """Random publications drawn by several reviewers each (so papers are
+    co-authored), random submissions, and one reviewer whose only paper has an
+    empty embedding. Returns the paths plus the reviewer -> papers map and the
+    per-paper venue weights for _reference_loop."""
+    archive_dir = tmp_path / "archives"
+    archive_dir.mkdir()
+    paper_ids = [f"P{i}" for i in range(num_papers)]
+    paper_weights = {pid: float(rng.uniform(0.5, 2.0)) for pid in paper_ids} if weights else {}
+
+    def content(pid):
+        c = {"title": pid, "abstract": pid}
+        if weights:
+            c["weight"] = paper_weights[pid]
+        return c
+
+    reviewer_papers = {}
+    for r in range(num_reviewers):
+        papers = rng.choice(paper_ids, size=int(rng.integers(1, 9)), replace=False).tolist()
+        reviewer_papers[f"~Rev{r}"] = papers
+        (archive_dir / f"~Rev{r}.jsonl").write_text(
+            "".join(json.dumps({"id": pid, "content": content(pid)}) + "\n" for pid in papers)
+        )
+    (archive_dir / "~BadOnly1.jsonl").write_text(
+        json.dumps({"id": "BAD", "content": {"title": "Bad", "abstract": "bad"}}) + "\n"
+    )
+
+    sub_dir = tmp_path / "submissions"
+    sub_dir.mkdir()
+    sub_ids = [f"Sub{i}" for i in range(num_submissions)]
+    for sid in sub_ids:
+        (sub_dir / f"{sid}.jsonl").write_text(
+            json.dumps({"id": sid, "content": {"title": sid, "abstract": sid}}) + "\n"
+        )
+
+    pub_path = tmp_path / "pub2vec_specter.jsonl"
+    pub_path.write_text(
+        "".join(json.dumps({"paper_id": pid, "embedding": rng.standard_normal(768).tolist()}) + "\n" for pid in paper_ids)
+        + json.dumps({"paper_id": "BAD", "embedding": []}) + "\n"
+    )
+    sub_path = tmp_path / "sub2vec_specter.jsonl"
+    sub_path.write_text(
+        "".join(json.dumps({"paper_id": sid, "embedding": rng.standard_normal(768).tolist()}) + "\n" for sid in sub_ids)
+    )
+    return archive_dir, sub_dir, pub_path, sub_path, reviewer_papers, paper_weights
+
+
+@pytest.mark.parametrize("weights", [False, True])
+@pytest.mark.parametrize("mode,avg,max_score,percentile", [
+    ("max", False, True, None),
+    ("average", True, False, None),
+    ("percentile", False, True, 30),
+])
+def test_chunked_scoring_matches_full_matrix(tmp_path, capsys, mode, avg, max_score, percentile, weights):
+    """all_scores walks the submissions in row chunks so the full
+    submissions x publications matrix (70GB for a 35k x 500k job) never exists.
+    The result must not depend on the chunk size: the min-max normalization
+    has to use the global min/max, not each chunk's, and venue weights and
+    every reduction mode have to match scoring the whole matrix at once."""
+    rng = np.random.default_rng(seed=7)
+    num_papers, num_reviewers, num_submissions = 60, 15, 23
+    archive_dir, sub_dir, pub_path, sub_path, reviewer_papers, paper_weights = _write_random_scoring_inputs(
+        tmp_path, rng, num_papers, num_reviewers, num_submissions, weights=weights
+    )
+    _, reference = _reference_loop(
+        pub_path, sub_path, reviewer_papers, mode=mode, percentile=percentile,
+        weights=paper_weights or None, normalize=True,
+    )
+
+    num_train = num_papers + 1  # plus the empty "BAD" embedding, scored as a zero row
+    budgets = {
+        "single_chunk": (SCORE_CHUNK_BYTES, 1),
+        "one_row_per_chunk": (1, num_submissions),
+        "uneven_chunks": (7 * num_train * 4, 4),  # 7 rows per chunk: 7+7+7+2
+    }
+    for label, (budget, expected_chunks) in budgets.items():
+        predictor = _make_predictor(
+            tmp_path / label,
+            average_score=avg,
+            max_score=max_score,
+            percentile_select=percentile,
+            venue_specific_weights=weights or None,
+        )
+        predictor.normalize_scores = True
+        predictor.score_chunk_bytes = budget
+        predictor.set_archives_dataset(ArchivesDataset(archives_path=archive_dir))
+        predictor.set_submissions_dataset(SubmissionsDataset(submissions_path=sub_dir))
+        capsys.readouterr()
+        predictor.all_scores(publications_path=pub_path, submissions_path=sub_path)
+        assert f"in {expected_chunks} chunk(s)" in capsys.readouterr().out, label
+
+        assert predictor.test_id_list == [f"Sub{i}" for i in range(num_submissions)]
+        assert set(predictor.reviewer_ids) == set(reviewer_papers)  # ~BadOnly1 is skipped
+        assert predictor.scores_matrix.shape == (num_submissions, num_reviewers)
+        for rev_id, expected in reference.items():
+            col = predictor.reviewer_ids.index(rev_id)
+            torch.testing.assert_close(
+                predictor.scores_matrix[:, col], expected.float(), atol=1e-4, rtol=0,
+                msg=lambda m: f"{label} / {rev_id}: {m}",
+            )
+
+
+@pytest.mark.parametrize("normalize_scores,low", [(True, 0.0), (False, -1.0)])
+def test_ensemble_merge_in_chunks_matches_full_merge(normalize_scores, low):
+    """The ensemble merges the SPECTER2 and SciNCL matrices in row chunks, in
+    place, and then releases the component matrices, so at most two full
+    matrices exist at once. It must give exactly what merging the whole
+    matrices at once into a new tensor gives."""
+    gen = torch.Generator().manual_seed(0)
+    # Values outside [low, 1] so the clamp is exercised on both ends.
+    specter_m = torch.rand(9, 5, generator=gen) * 3 - 1.5
+    scincl_m = torch.rand(9, 5, generator=gen) * 3 - 1.5
+    alpha = 0.3
+    expected = torch.clamp(specter_m * alpha + scincl_m * (1 - alpha), low, 1.0)
+    expected = (expected * 10000).round() / 10000
+
+    model = specter2_scincl.EnsembleModel.__new__(specter2_scincl.EnsembleModel)
+    model.specter_predictor = SimpleNamespace(
+        all_scores=lambda **kwargs: None, scores_matrix=specter_m.clone(),
+        test_id_list=[f"Sub{i}" for i in range(9)], reviewer_ids=[f"~Rev{i}" for i in range(5)],
+    )
+    model.scincl_predictor = SimpleNamespace(
+        all_scores=lambda **kwargs: None, scores_matrix=scincl_m.clone(),
+        test_id_list=[f"Sub{i}" for i in range(9)], reviewer_ids=[f"~Rev{i}" for i in range(5)],
+    )
+    model.merge_alpha = alpha
+    model.normalize_scores = normalize_scores
+    model.score_chunk_bytes = 1  # one row per chunk
+
+    model.all_scores()
+
+    assert torch.equal(model.scores_matrix, expected)
+    assert model.specter_predictor.scores_matrix is None
+    assert model.scincl_predictor.scores_matrix is None
+
+
+def test_ensemble_merge_rejects_mismatched_layouts():
+    """Merging pairs rows and columns by position; if the two models disagree
+    on which submission or reviewer a position holds, fail instead of mixing them."""
+    model = specter2_scincl.EnsembleModel.__new__(specter2_scincl.EnsembleModel)
+    model.specter_predictor = SimpleNamespace(
+        all_scores=lambda **kwargs: None, scores_matrix=torch.zeros(2, 2),
+        test_id_list=["S1", "S2"], reviewer_ids=["~A1", "~B1"],
+    )
+    model.scincl_predictor = SimpleNamespace(
+        all_scores=lambda **kwargs: None, scores_matrix=torch.zeros(2, 2),
+        test_id_list=["S2", "S1"], reviewer_ids=["~A1", "~B1"],
+    )
+    model.merge_alpha = 0.5
+    model.normalize_scores = True
+    with pytest.raises(ValueError, match="submission"):
+        model.all_scores()
+
+
+def test_load_emb_dict_accepts_numpy_arrays_and_lists(tmp_path):
+    """Embeddings now arrive as float32 numpy arrays (model output and the
+    global cache) or as lists (JSON files). Loading must give exactly the
+    tensor that torch.tensor(list_of_lists) used to give."""
+    predictor = _make_predictor(tmp_path, average_score=False, max_score=True)
+    rng = np.random.default_rng(seed=1)
+    as_list = rng.standard_normal(768).tolist()  # float64 values: exercises the float32 rounding
+    as_array = rng.standard_normal(768).astype(np.float32)
+
+    emb, ids, bad_ids, _ = predictor._load_emb_dict({"list": as_list, "array": as_array, "bad": []})
+
+    expected = torch.tensor([as_list, as_array.tolist(), [0.0] * 768])
+    expected = expected / (expected.norm(dim=1, keepdim=True) + 0.000000000001)
+    assert ids == ["list", "array", "bad"]
+    assert bad_ids == {"bad"}
+    assert emb.dtype == torch.float32
+    assert torch.equal(emb, expected)
+
+
+def test_embed_writes_numpy_embeddings_as_json_lists(tmp_path):
+    """embed() keeps embeddings as numpy arrays in memory but must write the
+    same JSON lines as before (when they were lists of Python floats)."""
+    predictor = _make_predictor(tmp_path, average_score=False, max_score=True)
+    as_array = np.random.default_rng(seed=2).standard_normal(768).astype(np.float32)
+    as_list = [0.25] * 768
+    metadata = tmp_path / "paper_data.json"
+    metadata.write_text(json.dumps({
+        "A": {"paper_id": "A", "title": "A", "abstract": "a"},
+        "B": {"paper_id": "B", "title": "B", "abstract": "b"},
+    }))
+    predictor.cached_embeddings = {"A": as_array, "B": as_list}
+    output_path = tmp_path / "pub2vec_specter.jsonl"
+
+    embeddings = predictor.embed(str(metadata), output_path=output_path)
+
+    assert embeddings["A"] is as_array
+    assert output_path.read_text().splitlines() == [
+        json.dumps({"paper_id": "A", "embedding": as_array.tolist()}),
+        json.dumps({"paper_id": "B", "embedding": as_list}),
+    ]
+
+
+@pytest.mark.parametrize("module,model_cls,predictor_cls", [
+    ("specter", "AutoAdapterModel", "Specter2Predictor"),
+    ("scincl", "AutoModel", "SciNCLPredictor"),
+])
+def test_batch_predict_returns_independent_float32_arrays(tmp_path, module, model_cls, predictor_cls):
+    """Each new embedding is its own float32 array (~3KB) instead of a list of
+    Python floats (~25KB), and must not keep the batch's hidden states alive."""
+    target = f"expertise.models.specter2_scincl.{module}"
+    with patch(f"{target}.AutoTokenizer.from_pretrained", return_value=MagicMock()), \
+         patch(f"{target}.{model_cls}.from_pretrained", return_value=MagicMock()):
+        predictor = getattr(specter2_scincl, predictor_cls)(
+            specter_dir="../expertise-utils/specter/", work_dir=str(tmp_path), use_cuda=False,
+        )
+
+    class _Inputs(dict):
+        def to(self, device):
+            return self
+
+    hidden = torch.randn(2, 5, 768)
+    predictor.tokenizer = MagicMock(return_value=_Inputs(input_ids=torch.zeros(2, 5, dtype=torch.long)))
+    predictor.tokenizer.sep_token = "[SEP]"
+    predictor.model = MagicMock(return_value=SimpleNamespace(last_hidden_state=hidden))
+
+    out = predictor._batch_predict([
+        ("A", {"paper_id": "A", "title": "a", "abstract": "x"}),
+        ("B", {"paper_id": "B", "title": "b", "abstract": None}),
+    ])
+
+    assert [item["paper_id"] for item in out] == ["A", "B"]
+    for i, item in enumerate(out):
+        emb = item["embedding"]
+        assert isinstance(emb, np.ndarray)
+        assert emb.dtype == np.float32 and emb.shape == (768,)
+        assert emb.base is None  # owns its memory rather than viewing the hidden-state buffer
+        np.testing.assert_array_equal(emb, hidden[i, 0].numpy())
+
+
+def _make_ensemble(work_dir, **kwargs):
+    """EnsembleModel with tokenizer/model loading mocked out."""
+    base = "expertise.models.specter2_scincl"
+    with patch(f"{base}.specter.AutoTokenizer.from_pretrained", return_value=MagicMock()), \
+         patch(f"{base}.specter.AutoAdapterModel.from_pretrained", return_value=MagicMock()), \
+         patch(f"{base}.scincl.AutoTokenizer.from_pretrained", return_value=MagicMock()), \
+         patch(f"{base}.scincl.AutoModel.from_pretrained", return_value=MagicMock()):
+        return specter2_scincl.EnsembleModel(
+            specter_dir="../expertise-utils/specter/", work_dir=str(work_dir), use_cuda=False, use_redis=False, **kwargs
+        )
+
+
+def test_ensemble_scores_do_not_depend_on_cache_coverage(tmp_path):
+    """The global cache can hold a paper for one model but not the other (for
+    example a submission embedded earlier by a 'specter2'-only job). The
+    ensemble merges the SPECTER2 and SciNCL matrices row by row and column by
+    column, so both models must lay out submissions and publications in the
+    same order however many of their embeddings came from the cache. Each
+    (submission, reviewer) score must match a run with no cache at all."""
+    archive_dir = tmp_path / "archives"
+    archive_dir.mkdir()
+    for rev, papers in {"~Rev1": ["P1", "P2"], "~Rev2": ["P3"], "~Rev3": ["P2", "P4"]}.items():
+        (archive_dir / f"{rev}.jsonl").write_text(
+            "".join(json.dumps({"id": p, "content": {"title": p, "abstract": p}}) + "\n" for p in papers)
+        )
+    sub_dir = tmp_path / "submissions"
+    sub_dir.mkdir()
+    for sid in ("S1", "S2", "S3"):
+        (sub_dir / f"{sid}.jsonl").write_text(json.dumps({"id": sid, "content": {"title": sid, "abstract": sid}}) + "\n")
+
+    rng = np.random.default_rng(seed=5)
+    paper_ids = ["P1", "P2", "P3", "P4", "S1", "S2", "S3"]
+    true_emb = {(m, p): rng.standard_normal(768).astype(np.float32) for m in ("specter", "scincl") for p in paper_ids}
+
+    def run(work_dir, specter_cache, scincl_cache, compute_paper_paper=False):
+        model = _make_ensemble(work_dir, compute_paper_paper=compute_paper_paper)
+        model.set_archives_dataset(ArchivesDataset(archives_path=archive_dir))
+        model.set_submissions_dataset(SubmissionsDataset(submissions_path=sub_dir))
+        for predictor, name, cache in ((model.specter_predictor, "specter", specter_cache),
+                                       (model.scincl_predictor, "scincl", scincl_cache)):
+            predictor.cached_embeddings = {p: true_emb[(name, p)] for p in cache}
+            predictor._batch_predict = lambda batch, name=name: [
+                {"paper_id": paper["paper_id"], "embedding": true_emb[(name, paper["paper_id"])]} for _, paper in batch
+            ]
+            predictor.publication_embeddings = predictor.embed(os.path.join(predictor.work_dir, f"{name}_reviewer_paper_data.json"))
+            predictor.submission_embeddings = predictor.embed(os.path.join(predictor.work_dir, f"{name}_submission_paper_data.json"))
+        model.all_scores()
+        return {
+            (tid, cid): model.scores_matrix[i, j].item()
+            for i, tid in enumerate(model.test_id_list)
+            for j, cid in enumerate(model.reviewer_ids)
+        }
+
+    for paper_paper in (False, True):
+        label = "paper_paper" if paper_paper else "reviewers"
+        uncached = run(tmp_path / f"uncached_{label}", [], [], paper_paper)
+        # SPECTER2 has S3 and P4 cached, SciNCL has S1 cached: different coverage per model.
+        partly_cached = run(tmp_path / f"cached_{label}", ["S3", "P4"], ["S1"], paper_paper)
+        assert partly_cached == uncached, label
