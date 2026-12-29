@@ -277,11 +277,12 @@ class Helpers:
             for note_json in data['notes'][datasource_invitation]:
                 content = note_json['content']
                 cdate = note_json.get('cdate')
+                title = content.get('title').get('value') if isinstance(content.get('title'), dict) else content.get('title')
 
-                if content.get('title') not in existing_titles:
+                if title not in existing_titles:
 
                     content = {
-                        'title': { 'value': content.get('title').get('value') if isinstance(content.get('title'), dict) else content.get('title') },
+                        'title': { 'value': title },
                         'abstract': { 'value': content.get('abstract').get('value') if isinstance(content.get('abstract'), dict) else content.get('abstract') },
                         'venueid': { 'value': content.get('venueid', {}).get('value')},
                         'authors': { 'value': ['Test User']},
