@@ -190,6 +190,27 @@ def shared_reviewers(openreview_client, venues):
     return group_id
 
 
+@pytest.fixture(scope='module')
+def expired_submissions(openreview_client, venues):
+    invitation_id = f'{OTHER_VENUE_ID}/-/Past_Submission'
+    openreview_client.post_invitation_edit(
+        invitations=f'{OTHER_VENUE_ID}/-/Edit',
+        signatures=[OTHER_VENUE_ID],
+        readers=[OTHER_VENUE_ID],
+        writers=[OTHER_VENUE_ID],
+        invitation=openreview.api.Invitation(
+            id=invitation_id,
+            readers=['everyone'],
+            writers=[OTHER_VENUE_ID],
+            signatures=[OTHER_VENUE_ID],
+            invitees=['~'],
+            expdate=1,
+            edge={}
+        )
+    )
+    return {'type': 'Note', 'invitation': invitation_id}
+
+
 def group(group_id):
     return {'type': 'Group', 'memberOf': group_id}
 
@@ -333,6 +354,18 @@ def test_venue_can_compare_another_venues_papers_with_its_own(local_service, ven
     response = submit(local_service, venue, OTHER_SUBMISSIONS, OWN_SUBMISSIONS)
 
     assert_queued(local_service, venue, response)
+
+
+def test_venue_can_compare_its_papers_with_a_venue_whose_deadline_passed(local_service, venue, expired_submissions):
+    response = submit(local_service, venue, expired_submissions, OWN_SUBMISSIONS)
+
+    assert_queued(local_service, venue, response)
+
+
+def test_venue_cannot_score_reviewer_ids_against_a_venue_whose_deadline_passed(local_service, venue, expired_submissions):
+    response = submit(local_service, venue, REVIEWER_IDS, expired_submissions)
+
+    assert_refused(local_service, venue, response, 403, NOTHING_OWNED_MESSAGE)
 
 
 @pytest.mark.parametrize('entity_b', [OWN_SUBMISSIONS, INLINE_SUBMISSIONS], ids=['own papers', 'inline submissions'])

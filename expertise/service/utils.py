@@ -289,13 +289,22 @@ class APIRequest(object):
         invitation_ids = [entity['invitation'] for entity in entities if 'invitation' in entity]
         if not any(owners) and not invitation_ids:
             return
-        if any(openreview_client.get_invitation(id).domain == self.user_id for id in invitation_ids):
+        if any(self._owns_invitation(openreview_client, id) for id in invitation_ids):
             return
 
         raise openreview.OpenReviewException(
             f'Forbidden: Nothing in this request belongs to {self.user_id}. '
             'At least one entity must be a group or papers of the venue making the request.'
         )
+
+    def _owns_invitation(self, openreview_client, invitation_id):
+        try:
+            return openreview_client.get_invitation(invitation_id).domain == self.user_id
+        except openreview.OpenReviewException as error:
+            # The API only returns an expired invitation to its writers, although its submissions can still be scored.
+            if error.args[0].get('status') in (400, 403, 404):
+                return False
+            raise
 
     def _fetch_owner(self, openreview_client, entity):
         if 'memberOf' in entity:
