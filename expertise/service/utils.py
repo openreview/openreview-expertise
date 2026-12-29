@@ -282,6 +282,8 @@ class APIRequest(object):
 
     def _check_entities(self, openreview_client):
         entities = (self.entityA, self.entityB)
+        for entity in entities:
+            self._check_sources(entity)
         owners = [self._fetch_owner(openreview_client, entity) for entity in entities]
         if self.user_id in ANY_VENUE_SUBMITTER_IDS or self.user_id in owners:
             return
@@ -296,6 +298,15 @@ class APIRequest(object):
             f'Forbidden: Nothing in this request belongs to {self.user_id}. '
             'At least one entity must be a group or papers of the venue making the request.'
         )
+
+    @staticmethod
+    def _check_sources(entity):
+        for field in ('memberOf', 'reviewerIds', 'id', 'invitation', 'withVenueid', 'submissions'):
+            if field in entity and not entity[field]:
+                raise openreview.OpenReviewException(f'Bad request: {field} must not be empty')
+        # The API reads '.*' as a pattern, and the client returns only the first group that matches it.
+        if '.*' in entity.get('memberOf', ''):
+            raise openreview.OpenReviewException('Bad request: memberOf must name a single group')
 
     def _owns_invitation(self, openreview_client, invitation_id):
         try:

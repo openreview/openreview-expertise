@@ -637,12 +637,12 @@ class ExpertiseService(BaseExpertiseService):
     def start_expertise(self, request, client):
         descriptions = JobDescription.VALS.value
 
+        config = self._validate_request(client, deepcopy(request))
+
         job_name = self._get_job_name(request)
         request_log = self._get_log_from_request(request)
 
         request_key = self.get_key_from_request(request)
-
-        config = self._validate_request(client, request)
 
         with self._submit_lock:
             if request_key in self._pending_request_keys:
@@ -1055,12 +1055,12 @@ class ExpertiseCloudService(BaseExpertiseService):
     def start_expertise(self, request, client):
         descriptions = JobDescription.VALS.value
 
+        config = self._validate_request(client, deepcopy(request))
+
         job_name = self._get_job_name(request)
         request_log = self._get_log_from_request(request)
 
         request_key = self.get_key_from_request(request)
-
-        config = self._validate_request(client, deepcopy(request))
 
         with self._submit_lock:
             if request_key in self._pending_request_keys:

@@ -417,6 +417,31 @@ def test_an_expertise_selection_invitation_does_not_count_as_owned_data(local_se
     assert_refused(local_service, venue, response, 403, NOTHING_OWNED_MESSAGE)
 
 
+@pytest.mark.parametrize('entity_a, entity_b, field', [
+    (group(''), OWN_SUBMISSIONS, 'memberOf'),
+    (group(None), OWN_SUBMISSIONS, 'memberOf'),
+    ({'type': 'Group', 'reviewerIds': []}, OWN_SUBMISSIONS, 'reviewerIds'),
+    (OWN_REVIEWERS, paper(''), 'id'),
+    (REVIEWER_IDS, {'type': 'Note', 'withVenueid': ''}, 'withVenueid'),
+    (REVIEWER_IDS, {'type': 'Note', 'withVenueid': None}, 'withVenueid'),
+    (OWN_REVIEWERS, {'type': 'Note', 'invitation': ''}, 'invitation'),
+    (OWN_REVIEWERS, {'type': 'Note', 'submissions': []}, 'submissions'),
+], ids=[
+    'empty group', 'null group', 'no reviewers', 'empty paper', 'empty withVenueid', 'null withVenueid',
+    'empty invitation', 'no submissions'
+])
+def test_an_entity_must_name_its_data(any_service, venue, entity_a, entity_b, field):
+    response = submit(any_service, venue, entity_a, entity_b)
+
+    assert_refused(any_service, venue, response, 400, f'Bad request: {field} must not be empty')
+
+
+def test_a_group_pattern_is_a_bad_request(local_service, venue):
+    response = submit(local_service, venue, group(f'{VENUE_ID}/Missing.*'), OWN_SUBMISSIONS)
+
+    assert_refused(local_service, venue, response, 400, 'Bad request: memberOf must name a single group')
+
+
 @pytest.mark.parametrize('entity_b', [OWN_SUBMISSIONS, INLINE_SUBMISSIONS], ids=['own papers', 'inline submissions'])
 def test_venue_can_score_reviewer_ids(local_service, venue, entity_b):
     response = submit(local_service, venue, REVIEWER_IDS, entity_b)
