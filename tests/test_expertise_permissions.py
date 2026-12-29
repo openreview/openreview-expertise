@@ -7,14 +7,14 @@ import redis
 
 import expertise.service
 import expertise.service.routes as routes
+from conftest import Helpers
 
 BASEURL_V2 = 'http://localhost:3001'
-REDIS_DB = 8
+REDIS_DB = 12
 
 VENUE_ID = 'OWN.cc'
 OTHER_VENUE_ID = 'OTHER.cc'
 ANONYMOUS_AREA_CHAIRS = f'{VENUE_ID}/Submission1/Area_Chairs'
-SHARED_REVIEWERS = f'{OTHER_VENUE_ID}/Shared_Reviewers'
 
 NOT_A_VENUE_MESSAGE = (
     'Forbidden: Only venues can request expertise scores. '
@@ -26,14 +26,7 @@ NOTHING_OWNED_MESSAGE = f'Forbidden: Nothing in this request belongs to {VENUE_I
 SERVICE_CONFIG = {
     'LOG_FILE': 'pytest.log',
     'WORKING_DIR': './tests/jobs',
-    'IN_TEST': True,
-    'REDIS_ADDR': 'localhost',
-    'REDIS_PORT': 6379,
     'REDIS_CONFIG_DB': REDIS_DB,
-    'REDIS_EMBEDDINGS_DB': 11,
-    'SPECTER_DIR': '../expertise-utils/specter/',
-    'MFR_VOCAB_DIR': '../expertise-utils/multifacet_recommender/feature_vocab_file',
-    'MFR_CHECKPOINT_DIR': '../expertise-utils/multifacet_recommender/mfr_model_checkpoint/',
 }
 
 CLOUD_CONFIG = {
@@ -123,7 +116,7 @@ def empty_queue():
 
 @pytest.fixture(scope='module')
 def author(venues):
-    return openreview.api.OpenReviewClient(baseurl=BASEURL_V2, username='test@mail.com', password='Or$3cur3P@ssw0rd')
+    return openreview.api.OpenReviewClient(baseurl=BASEURL_V2, username='test@mail.com', password=Helpers.strong_password)
 
 
 def impersonate(openreview_client, group_id):
@@ -139,7 +132,6 @@ def venue(openreview_client, venues):
 
 @pytest.fixture(scope='module')
 def inactive_venue(openreview_client, venues):
-    """OTHER.cc's own token, for a test that needs the venue out of active_venues."""
     caller = impersonate(openreview_client, OTHER_VENUE_ID)
     openreview_client.remove_members_from_group('active_venues', OTHER_VENUE_ID)
     yield caller
@@ -151,20 +143,23 @@ def support(openreview_client):
     return impersonate(openreview_client, 'openreview.net/Support')
 
 
+def submission(openreview_client, venue_id, number):
+    return openreview_client.get_all_notes(invitation=f'{venue_id}/-/Submission', number=number)[0]
+
+
 @pytest.fixture(scope='module')
 def own_paper(openreview_client, venues):
-    return openreview_client.get_all_notes(invitation=f'{VENUE_ID}/-/Submission', number=1)[0]
+    return submission(openreview_client, VENUE_ID, 1)
 
 
 @pytest.fixture(scope='module')
 def other_paper(openreview_client, venues):
-    return openreview_client.get_all_notes(invitation=f'{OTHER_VENUE_ID}/-/Submission', number=1)[0]
+    return submission(openreview_client, OTHER_VENUE_ID, 1)
 
 
 @pytest.fixture(scope='module')
 def shared_paper(openreview_client, venues):
-    """A paper of OTHER.cc that OWN.cc can read."""
-    note = openreview_client.get_all_notes(invitation=f'{OTHER_VENUE_ID}/-/Submission', number=2)[0]
+    note = submission(openreview_client, OTHER_VENUE_ID, 2)
     openreview_client.post_note_edit(
         invitation=f'{OTHER_VENUE_ID}/-/Edit',
         signatures=[OTHER_VENUE_ID],
@@ -177,14 +172,14 @@ def shared_paper(openreview_client, venues):
 
 @pytest.fixture(scope='module')
 def shared_reviewers(openreview_client, venues):
-    """A committee of OTHER.cc that OWN.cc can read."""
+    group_id = f'{OTHER_VENUE_ID}/Shared_Reviewers'
     openreview_client.post_group_edit(
         invitation=f'{OTHER_VENUE_ID}/-/Edit',
         signatures=[OTHER_VENUE_ID],
         readers=[OTHER_VENUE_ID],
         writers=[OTHER_VENUE_ID],
         group=openreview.api.Group(
-            id=SHARED_REVIEWERS,
+            id=group_id,
             readers=[OTHER_VENUE_ID, VENUE_ID],
             writers=[OTHER_VENUE_ID],
             signatures=[OTHER_VENUE_ID],
@@ -192,7 +187,7 @@ def shared_reviewers(openreview_client, venues):
             members=['~Harold_Rice1']
         )
     )
-    return SHARED_REVIEWERS
+    return group_id
 
 
 def group(group_id):
@@ -205,6 +200,7 @@ def paper(paper_id):
 
 REVIEWER_IDS = {'type': 'Group', 'reviewerIds': ['~Harold_Rice1']}
 INLINE_SUBMISSIONS = {'type': 'Note', 'submissions': [{'id': 'inline', 'title': 'A title', 'abstract': 'An abstract'}]}
+OWN_REVIEWERS = group(f'{VENUE_ID}/Reviewers')
 OWN_SUBMISSIONS = {'type': 'Note', 'invitation': f'{VENUE_ID}/-/Submission'}
 OTHER_SUBMISSIONS = {'type': 'Note', 'invitation': f'{OTHER_VENUE_ID}/-/Submission'}
 
@@ -246,7 +242,7 @@ def test_author_cannot_score_their_paper_against_its_anonymous_area_chairs(any_s
 def test_program_chairs_must_impersonate_the_venue_itself(any_service, openreview_client, own_paper):
     program_chairs = impersonate(openreview_client, f'{VENUE_ID}/Program_Chairs')
 
-    response = submit(any_service, program_chairs, group(f'{VENUE_ID}/Reviewers'), paper(own_paper.id))
+    response = submit(any_service, program_chairs, OWN_REVIEWERS, paper(own_paper.id))
 
     assert_refused(any_service, program_chairs, response, 403, NOT_A_VENUE_MESSAGE)
 
@@ -258,7 +254,7 @@ def test_venue_outside_active_venues_is_refused(any_service, inactive_venue):
 
 
 def test_active_venue_can_submit(any_service, venue, own_paper):
-    response = submit(any_service, venue, group(f'{VENUE_ID}/Reviewers'), paper(own_paper.id))
+    response = submit(any_service, venue, OWN_REVIEWERS, paper(own_paper.id))
 
     assert_queued(any_service, venue, response)
 
@@ -270,7 +266,7 @@ def test_support_can_submit_for_any_venue(any_service, support):
 
 
 def test_superuser_can_submit_for_any_venue(any_service, openreview_client, own_paper):
-    response = submit(any_service, openreview_client, group(f'{VENUE_ID}/Reviewers'), paper(own_paper.id))
+    response = submit(any_service, openreview_client, OWN_REVIEWERS, paper(own_paper.id))
 
     assert_queued(any_service, openreview_client, response)
 
@@ -284,8 +280,8 @@ def test_support_cannot_set_machine_type(any_service, support):
 @pytest.mark.parametrize('entity_a, entity_b, status, message', [
     (group(f'{OTHER_VENUE_ID}/Reviewers'), OWN_SUBMISSIONS, 403, f'not reader of {OTHER_VENUE_ID}/Reviewers'),
     (group(f'{VENUE_ID}/Missing'), OWN_SUBMISSIONS, 404, f'Group Not Found: {VENUE_ID}/Missing'),
-    (group(f'{VENUE_ID}/Reviewers'), group(f'{VENUE_ID}/Missing'), 404, f'Group Not Found: {VENUE_ID}/Missing'),
-    (group(f'{VENUE_ID}/Reviewers'), paper('missingPaper'), 404, 'The Note missingPaper was not found'),
+    (OWN_REVIEWERS, group(f'{VENUE_ID}/Missing'), 404, f'Group Not Found: {VENUE_ID}/Missing'),
+    (OWN_REVIEWERS, paper('missingPaper'), 404, 'The Note missingPaper was not found'),
 ], ids=['unreadable group', 'missing group', 'missing group in entityB', 'missing paper'])
 def test_venue_is_told_which_entity_it_cannot_read(local_service, venue, entity_a, entity_b, status, message):
     response = submit(local_service, venue, entity_a, entity_b)
@@ -294,7 +290,7 @@ def test_venue_is_told_which_entity_it_cannot_read(local_service, venue, entity_
 
 
 def test_venue_is_refused_a_paper_it_cannot_read(local_service, venue, other_paper):
-    response = submit(local_service, venue, group(f'{VENUE_ID}/Reviewers'), paper(other_paper.id))
+    response = submit(local_service, venue, OWN_REVIEWERS, paper(other_paper.id))
 
     assert_refused(local_service, venue, response, 403, f'permission to see Note {other_paper.id}')
 
@@ -311,7 +307,7 @@ def test_venue_cannot_score_reviewer_ids_against_papers_of_another_venue(local_s
 
 
 def test_venue_can_score_its_reviewers_against_a_shared_paper(local_service, venue, shared_paper):
-    response = submit(local_service, venue, group(f'{VENUE_ID}/Reviewers'), paper(shared_paper.id))
+    response = submit(local_service, venue, OWN_REVIEWERS, paper(shared_paper.id))
 
     assert_queued(local_service, venue, response)
 
@@ -360,13 +356,13 @@ def test_venue_cannot_score_shared_reviewers_without_data_of_its_own(local_servi
 
 
 def test_reviewer_ids_in_entity_b_are_a_bad_request(local_service, venue):
-    response = submit(local_service, venue, group(f'{VENUE_ID}/Reviewers'), REVIEWER_IDS)
+    response = submit(local_service, venue, OWN_REVIEWERS, REVIEWER_IDS)
 
     assert_refused(local_service, venue, response, 400, 'Bad request: reviewerIds is only supported in entityA')
 
 
 def test_refused_caller_does_not_learn_that_the_same_request_is_queued(any_service, venue, author, own_paper):
-    entities = group(f'{VENUE_ID}/Reviewers'), paper(own_paper.id)
+    entities = OWN_REVIEWERS, paper(own_paper.id)
     assert_queued(any_service, venue, submit(any_service, venue, *entities))
 
     response = submit(any_service, author, *entities)

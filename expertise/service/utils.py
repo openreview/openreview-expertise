@@ -25,6 +25,7 @@ from expertise.utils.utils import generate_job_id
 import re
 SUPERUSER_IDS = ['openreview.net', 'OpenReview.net', '~Super_User1']
 SUPPORT_IDS = ['openreview.net/Support', 'OpenReview.net/Support']
+ANY_VENUE_SUBMITTER_IDS = SUPERUSER_IDS + SUPPORT_IDS
 ACTIVE_VENUES_ID = 'active_venues'
 
 def get_user_id(openreview_client):
@@ -271,7 +272,7 @@ class APIRequest(object):
                     self.alternate_exclusion_inv = edge_inv_id
 
     def _check_caller(self, openreview_client):
-        if self.user_id in SUPERUSER_IDS + SUPPORT_IDS:
+        if self.user_id in ANY_VENUE_SUBMITTER_IDS:
             return
         if self.user_id not in openreview_client.get_group(ACTIVE_VENUES_ID).members:
             raise openreview.OpenReviewException(
@@ -280,11 +281,9 @@ class APIRequest(object):
             )
 
     def _check_entities(self, openreview_client):
-        """Raises when the caller cannot read a group or paper it names, or
-        when the calling venue owns neither side of the request."""
         entities = (self.entityA, self.entityB)
         owners = [self._fetch_owner(openreview_client, entity) for entity in entities]
-        if self.user_id in SUPERUSER_IDS + SUPPORT_IDS or self.user_id in owners:
+        if self.user_id in ANY_VENUE_SUBMITTER_IDS or self.user_id in owners:
             return
 
         invitation_ids = [entity['invitation'] for entity in entities if 'invitation' in entity]
