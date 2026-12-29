@@ -410,7 +410,7 @@ class BaseExpertiseService:
 
         Wraps the request in an APIRequest, calls APIRequest.validate(client)
         to resolve OpenReview-dependent fields (user_id, expertise-edge
-        invitation labels) and enforce caller permissions (machine_type),
+        invitation labels) and enforce caller permissions,
         then transforms it into a JobConfig via JobConfig.from_request.
 
         :param client: Authenticated OpenReview client for the calling user
@@ -642,6 +642,8 @@ class ExpertiseService(BaseExpertiseService):
 
         request_key = self.get_key_from_request(request)
 
+        config = self._validate_request(client, request)
+
         with self._submit_lock:
             if request_key in self._pending_request_keys:
                 raise openreview.OpenReviewException("Request already in process")
@@ -671,7 +673,6 @@ class ExpertiseService(BaseExpertiseService):
                 if job.data.get('request_key') == request_key:
                     raise openreview.OpenReviewException("Request already in queue")
 
-            config = self._validate_request(client, request)
             self._save_config(config)
             job_id = config.job_id
 
@@ -1059,6 +1060,8 @@ class ExpertiseCloudService(BaseExpertiseService):
 
         request_key = self.get_key_from_request(request)
 
+        config = self._validate_request(client, deepcopy(request))
+
         with self._submit_lock:
             if request_key in self._pending_request_keys:
                 raise openreview.OpenReviewException("Request already in process")
@@ -1088,7 +1091,6 @@ class ExpertiseCloudService(BaseExpertiseService):
                 if job.data.get('request_key') == request_key:
                     raise openreview.OpenReviewException("Request already in queue")
 
-            config = self._validate_request(client, deepcopy(request))
             config.mdate = int(time.time() * 1000)
             config.cloud_id = f"{config.job_id}-{int(time.time() * 1000)}"
             self._save_config(config)

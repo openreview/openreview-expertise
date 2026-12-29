@@ -24,6 +24,8 @@ from expertise.utils.utils import generate_job_id
 
 import re
 SUPERUSER_IDS = ['openreview.net', 'OpenReview.net', '~Super_User1']
+SUPPORT_IDS = ['openreview.net/Support', 'OpenReview.net/Support']
+ACTIVE_VENUES_ID = 'active_venues'
 
 def get_user_id(openreview_client):
     """
@@ -183,6 +185,8 @@ class APIRequest(object):
                 if 'expertise' in source_entity.keys():
                     target_entity['expertise'] = source_entity.pop('expertise')
             elif 'reviewerIds' in source_entity.keys():
+                if entity_id == 'entityB':
+                    raise openreview.OpenReviewException('Bad request: reviewerIds is only supported in entityA')
                 target_entity['reviewerIds'] = _get_from_entity('reviewerIds')
                 # Check for optional expertise field
                 if 'expertise' in source_entity.keys():
@@ -220,7 +224,9 @@ class APIRequest(object):
     def validate(self, openreview_client):
         """Resolve the fields that need an OpenReview client: the caller's
         user_id and any expertise-edge invitation labels. Also enforces caller
-        permissions (e.g. machine_type is restricted to superusers).
+        permissions: who can submit, that they can read the groups and papers
+        they name, that a venue owns one side of the request, and that only
+        superusers set machine_type.
 
         Required on the *worker* path — call this once on the same APIRequest
         instance that will be passed to JobConfig.from_request, so the resolved
@@ -235,10 +241,14 @@ class APIRequest(object):
         calls."""
         self.user_id = get_user_id(openreview_client)
 
+        self._check_caller(openreview_client)
+
         if self.user_id not in SUPERUSER_IDS and self.machine_type is not None:
             raise openreview.OpenReviewException(
                 'Forbidden: Insufficient permissions to set machine type'
             )
+
+        self._check_entities(openreview_client)
 
         if self.entityA.get('type') == 'Group':
             edge_inv = self.entityA.get('expertise')
@@ -259,6 +269,44 @@ class APIRequest(object):
                     self.alternate_inclusion_inv = edge_inv_id
                 else:
                     self.alternate_exclusion_inv = edge_inv_id
+
+    def _check_caller(self, openreview_client):
+        if self.user_id in SUPERUSER_IDS + SUPPORT_IDS:
+            return
+        if self.user_id not in openreview_client.get_group(ACTIVE_VENUES_ID).members:
+            raise openreview.OpenReviewException(
+                'Forbidden: Only venues can request expertise scores. '
+                'Impersonate the venue with client.impersonate(venue_id) and try again.'
+            )
+
+    def _check_entities(self, openreview_client):
+        """Raises when the caller cannot read a group or paper it names, or
+        when the calling venue owns neither side of the request."""
+        entities = (self.entityA, self.entityB)
+        owners = [self._fetch_owner(openreview_client, entity) for entity in entities]
+        if self.user_id in SUPERUSER_IDS + SUPPORT_IDS or self.user_id in owners:
+            return
+
+        invitation_ids = [entity['invitation'] for entity in entities if 'invitation' in entity]
+        if not any(owners) and not invitation_ids:
+            return
+        if any(openreview_client.get_invitation(id).domain == self.user_id for id in invitation_ids):
+            return
+
+        raise openreview.OpenReviewException(
+            f'Forbidden: Nothing in this request belongs to {self.user_id}. '
+            'At least one entity must be a group or papers of the venue making the request.'
+        )
+
+    def _fetch_owner(self, openreview_client, entity):
+        if 'memberOf' in entity:
+            return openreview_client.get_group(entity['memberOf']).domain
+        if 'id' in entity:
+            return openreview_client.get_note(entity['id']).domain
+        if 'withVenueid' in entity:
+            venueid = entity['withVenueid']
+            return self.user_id if venueid.startswith(f'{self.user_id}/') else venueid
+        return None
 
     @staticmethod
     def _extract_edge_inv_id(edge_inv):

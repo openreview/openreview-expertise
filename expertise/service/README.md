@@ -35,8 +35,30 @@ A valid request body has the following format:
 }
 ```
 
-Returns code `200` on successful job submission with: `{"job_id": "string"}`\
-Returns code `400` if there was an error in the submitted config
+Returns code `200` on successful job submission with: `{"jobId": "string"}`\
+Returns code `400` if there was an error in the submitted config, including `reviewerIds` in `entityB`, which is only supported in `entityA`\
+Returns code `403` if the caller cannot submit jobs, cannot read a group or paper named in the request, or owns nothing in the request\
+Returns code `404` if a group or paper named in the request does not exist
+
+No job is queued unless the response is `200`.
+
+### Who can submit
+Only members of the `active_venues` group, the Support group and superusers can submit jobs. Organizers must impersonate the venue itself with `client.impersonate(venue_id)`: a personal account or a subgroup of the venue, such as its program chairs, gets a `403`.
+
+### What a venue can request
+The caller must be able to read each group named in `memberOf` and each paper named in `id`. This also applies to Support and superusers.
+
+A venue must also own at least one of the two entities, unless neither has an owner. Support and superusers are exempt.
+
+| Input | Owner |
+|---|---|
+| `memberOf` | the group's `domain` |
+| paper `id` | the note's `domain` |
+| `invitation` | the invitation's `domain` |
+| `withVenueid` | the calling venue, when the value is its ID or starts with its ID followed by `/` |
+| `reviewerIds`, inline `submissions` | none |
+
+Expertise selection invitations do not count towards ownership.
 
 ## `GET /expertise/status`
 This endpoint gets the status of a single job with the given `job_id`. A valid request body has the following format:
