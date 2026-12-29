@@ -1,5 +1,5 @@
 # API Endpoints
-Every `/expertise` endpoint except `/expertise/test` needs an `Authorization` header with a valid OpenReview token, and returns code `403` when the token is missing, expired or rejected by the OpenReview API. If the login expires while a job is running, log in again to check its status and get its results.
+Every `/expertise` endpoint except `/expertise/test` needs an `Authorization` header with a valid OpenReview token, and returns code `403` when the token is missing, expired or rejected by the OpenReview API.
 
 ## `POST /expertise`
 A valid request body has the following format:
@@ -61,10 +61,7 @@ A venue must also own at least one of the two entities, unless neither has an ow
 Expertise selection invitations do not count towards ownership.
 
 ## `GET /expertise/status`
-This endpoint gets the status of a single job with the given `jobId`. A valid request body has the following format:
-```
-{"jobId": string}
-```
+This endpoint gets the status of a single job with the given `jobId`, sent as a query parameter: `/expertise/status?jobId=<job ID>`. Without it, the response lists every job submitted by the user, as `GET /expertise/status/all` does.
 
 Returns the status, if any, that were submitted by the user and has the job id:
 ```
@@ -78,10 +75,7 @@ Returns the status, if any, that were submitted by the user and has the job id:
 ```
 
 ## `GET /expertise/status/all`
-This endpoint gets the status of all jobs submitted by the user. A valid request body has the following format:
-```
-{}
-```
+This endpoint gets the status of all jobs submitted by the user.
 
 Returns a list of jobs, if any, that were submitted by the user and has the job id if provided:
 ```
@@ -99,13 +93,9 @@ Returns a list of jobs, if any, that were submitted by the user and has the job 
 ```
 
 ## `GET /expertise/results`
-This endpoint retrieves the results of a job with the matching job ID and optionally removes the scores from the server after retrieval. A valid request body has the following format:
-```
-{
-  "jobId": string,
-  "deleteOnGet": false [Optional],
-}
-```
+This endpoint retrieves the results of a job with the matching job ID and optionally removes the scores from the server after retrieval. It reads these query parameters:
+- `jobId`
+- `deleteOnGet`: optional, `false` by default
 
 Returns code `200` if the scores were successfully retrieved\
 Returns code `404` if there were no scores found for the current job \
