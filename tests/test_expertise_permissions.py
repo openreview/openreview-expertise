@@ -190,9 +190,8 @@ def shared_reviewers(openreview_client, venues):
     return group_id
 
 
-@pytest.fixture(scope='module')
-def expired_submissions(openreview_client, venues):
-    invitation_id = f'{OTHER_VENUE_ID}/-/Past_Submission'
+def post_other_venue_invitation(openreview_client, name, **fields):
+    invitation_id = f'{OTHER_VENUE_ID}/-/{name}'
     openreview_client.post_invitation_edit(
         invitations=f'{OTHER_VENUE_ID}/-/Edit',
         signatures=[OTHER_VENUE_ID],
@@ -200,15 +199,32 @@ def expired_submissions(openreview_client, venues):
         writers=[OTHER_VENUE_ID],
         invitation=openreview.api.Invitation(
             id=invitation_id,
-            readers=['everyone'],
             writers=[OTHER_VENUE_ID],
             signatures=[OTHER_VENUE_ID],
             invitees=['~'],
-            expdate=1,
-            edge={}
+            edge={},
+            **fields
         )
     )
     return {'type': 'Note', 'invitation': invitation_id}
+
+
+@pytest.fixture(scope='module')
+def expired_submissions(openreview_client, venues):
+    return post_other_venue_invitation(openreview_client, 'Past_Submission', readers=['everyone'], expdate=1)
+
+
+@pytest.fixture(scope='module')
+def unreadable_submissions(openreview_client, venues):
+    return post_other_venue_invitation(openreview_client, 'Private_Submission', readers=[OTHER_VENUE_ID])
+
+
+@pytest.fixture(scope='module')
+def missing_submissions(venues):
+    return {'type': 'Note', 'invitation': f'{OTHER_VENUE_ID}/-/Missing'}
+
+
+UNFETCHABLE_INVITATIONS = ['expired_submissions', 'unreadable_submissions', 'missing_submissions']
 
 
 def group(group_id):
@@ -292,6 +308,18 @@ def test_superuser_can_submit_for_any_venue(any_service, openreview_client, own_
     assert_queued(any_service, openreview_client, response)
 
 
+def test_support_is_refused_a_group_it_cannot_read(local_service, support):
+    response = submit(local_service, support, OWN_REVIEWERS, OWN_SUBMISSIONS)
+
+    assert_refused(local_service, support, response, 403, f'not reader of {VENUE_ID}/Reviewers')
+
+
+def test_superuser_is_refused_a_missing_group(local_service, openreview_client):
+    response = submit(local_service, openreview_client, group(f'{VENUE_ID}/Missing'), OWN_SUBMISSIONS)
+
+    assert_refused(local_service, openreview_client, response, 404, f'Group Not Found: {VENUE_ID}/Missing')
+
+
 def test_support_cannot_set_machine_type(any_service, support):
     response = submit(any_service, support, REVIEWER_IDS, OWN_SUBMISSIONS, machineType='large')
 
@@ -356,14 +384,32 @@ def test_venue_can_compare_another_venues_papers_with_its_own(local_service, ven
     assert_queued(local_service, venue, response)
 
 
-def test_venue_can_compare_its_papers_with_a_venue_whose_deadline_passed(local_service, venue, expired_submissions):
-    response = submit(local_service, venue, expired_submissions, OWN_SUBMISSIONS)
+@pytest.mark.parametrize('other_submissions', UNFETCHABLE_INVITATIONS)
+def test_venue_can_compare_its_papers_with_an_invitation_it_cannot_fetch(local_service, venue, request, other_submissions):
+    response = submit(local_service, venue, request.getfixturevalue(other_submissions), OWN_SUBMISSIONS)
 
     assert_queued(local_service, venue, response)
 
 
-def test_venue_cannot_score_reviewer_ids_against_a_venue_whose_deadline_passed(local_service, venue, expired_submissions):
-    response = submit(local_service, venue, REVIEWER_IDS, expired_submissions)
+@pytest.mark.parametrize('other_submissions', UNFETCHABLE_INVITATIONS)
+def test_venue_cannot_score_reviewer_ids_against_an_invitation_it_cannot_fetch(local_service, venue, request, other_submissions):
+    response = submit(local_service, venue, REVIEWER_IDS, request.getfixturevalue(other_submissions))
+
+    assert_refused(local_service, venue, response, 403, NOTHING_OWNED_MESSAGE)
+
+
+def test_an_api_outage_is_not_reported_as_owning_nothing(local_service, venue):
+    outage = openreview.OpenReviewException({'name': 'Error', 'message': 'Bad Gateway', 'status': 502})
+    with patch('openreview.api.OpenReviewClient.get_invitation', side_effect=outage):
+        response = submit(local_service, venue, REVIEWER_IDS, OWN_SUBMISSIONS)
+
+    assert_refused(local_service, venue, response, 500, 'Bad Gateway')
+
+
+def test_an_expertise_selection_invitation_does_not_count_as_owned_data(local_service, venue, shared_reviewers):
+    reviewers = {**group(shared_reviewers), 'expertise': {'invitation': f'{VENUE_ID}/-/Submission'}}
+
+    response = submit(local_service, venue, reviewers, OTHER_SUBMISSIONS)
 
     assert_refused(local_service, venue, response, 403, NOTHING_OWNED_MESSAGE)
 

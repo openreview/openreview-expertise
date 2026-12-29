@@ -95,9 +95,14 @@ def test_a_valid_login_is_accepted(service, openreview_client, test_client, grou
     assert response.status_code == 200, response.json
 
 
-def test_an_api_outage_is_not_reported_as_a_refusal(service, openreview_client):
-    outage = openreview.OpenReviewException({'name': 'Error', 'message': 'Bad Gateway', 'status': 502})
-    with patch('openreview.api.OpenReviewClient.get_group', side_effect=outage):
+@pytest.mark.parametrize('error, status', [
+    ({'name': 'ForbiddenError', 'message': 'Refused by the API', 'status': 403}, 403),
+    ({'name': 'Error', 'message': 'Refused by the API', 'status': 502}, 500),
+    ('Refused by the API', 500),
+], ids=['refusal', 'outage', 'unknown error'])
+def test_only_a_refusal_by_the_api_is_reported_as_one(service, openreview_client, error, status):
+    with patch('openreview.api.OpenReviewClient.get_group', side_effect=openreview.OpenReviewException(error)):
         response = service.get('/expertise/status/all', headers=openreview_client.headers)
 
-    assert response.status_code == 500, response.json
+    assert response.status_code == status, response.json
+    assert 'Refused by the API' in response.json['message']
