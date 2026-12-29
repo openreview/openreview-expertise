@@ -10,7 +10,7 @@ import expertise.service.routes as routes
 from conftest import Helpers
 
 BASEURL_V2 = 'http://localhost:3001'
-REDIS_DB = 12
+REDIS_DB = 7
 
 VENUE_ID = 'OWN.cc'
 OTHER_VENUE_ID = 'OTHER.cc'
