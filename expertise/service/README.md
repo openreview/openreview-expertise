@@ -1,4 +1,6 @@
 # API Endpoints
+Every `/expertise` endpoint except `/expertise/test` needs an `Authorization` header with a valid OpenReview token, and returns code `403` when the token is missing, expired or rejected by the OpenReview API.
+
 ## `POST /expertise`
 A valid request body has the following format:
 ```
