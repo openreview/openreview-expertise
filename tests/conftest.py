@@ -19,8 +19,18 @@ from openreview.api import Edge
 from openreview.venue import Venue
 from openreview.journal import Journal
 
+## The API's CI config uses Cloudflare's always-passing test secret, which accepts any token; this is the one openreview-api's own tests send:
+## https://developers.cloudflare.com/turnstile/reference/testing/
+ALWAYS_PASSING_TURNSTILE_TOKEN = '1x00000000000000000000AA'
+
+UPLOAD_FIXTURES = {
+    'pdf': os.path.join(os.path.dirname(__file__), 'data/paper.pdf'),
+}
+
 class Helpers:
     strong_password = 'Or$3cur3P@ssw0rd'
+    default_dob = 315532800
+    uploaded_files = {}
 
     @staticmethod
     def create_user(email, first, last, alternates=[], institution=None):
@@ -33,9 +43,10 @@ class Helpers:
         client = openreview.api.OpenReviewClient(baseurl = 'http://localhost:3001')
 
         fullname = f'{first} {last}'
-        res = client.register_user(email=email, fullname=fullname, password=Helpers.strong_password, dob=315532800)
+        res = client.register_user(email=email, fullname=fullname, password=Helpers.strong_password, dob=Helpers.default_dob)
         username = res.get('id')
         assert res, "Res i none"
+        institution_domain = institution or email.split('@')[1]
         profile_content={
             'names': [
                     {
@@ -45,17 +56,17 @@ class Helpers:
                     }
                 ],
             'emails': [email] + alternates,
-            'preferredEmail': 'info@openreview.net' if email == 'openreview.net' else email
-        }
-        if institution:
-            profile_content['history'] = [{
+            'preferredEmail': 'info@openreview.net' if email == 'openreview.net' else email,
+            'homepage': f"https://{fullname.replace(' ', '')}{int(time.time())}.openreview.net",
+            ## Activation replaces the stored content wholesale and dob is write-once, so it must repeat the registration value.
+            'dob': Helpers.default_dob,
+            'history': [{
                 'position': 'PhD Student',
                 'start': 2017,
                 'end': None,
-                'institution': {
-                    'domain': institution
-                }
+                'institution': { 'country': 'US', 'domain': institution_domain, 'name': institution_domain }
             }]
+        }
         res = client.activate_user(email, profile_content)
         assert res, "Res i none"
         return client
@@ -63,6 +74,26 @@ class Helpers:
     @staticmethod
     def get_user(email):
         return openreview.Client(baseurl = 'http://localhost:3000', username = email, password = Helpers.strong_password)
+
+    @staticmethod
+    def upload_file(client, invitation, field, extension='pdf'):
+        key = (client.profile.id, invitation, field, extension)
+        if key not in Helpers.uploaded_files:
+            Helpers.uploaded_files[key] = Helpers.put_attachment(client, UPLOAD_FIXTURES[extension], invitation, field)
+        return Helpers.uploaded_files[key]
+
+    @staticmethod
+    def put_attachment(client, file_path, invitation, field):
+        try:
+            return client.put_attachment(file_path, invitation, field)
+        except openreview.OpenReviewException as e:
+            if 'Human verification required' not in str(e):
+                raise
+        client.headers['cf-turnstile-token'] = ALWAYS_PASSING_TURNSTILE_TOKEN
+        try:
+            return client.put_attachment(file_path, invitation, field)
+        finally:
+            del client.headers['cf-turnstile-token']
 
     @staticmethod
     def await_queue(super_client=None):
