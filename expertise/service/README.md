@@ -55,7 +55,7 @@ A venue must also own at least one of the two entities, unless neither has an ow
 | `memberOf` | the group's `domain` |
 | paper `id` | the note's `domain` |
 | `invitation` | the invitation's `domain` |
-| `withVenueid` | the calling venue, when the value is its ID or starts with its ID followed by `/` |
+| `withVenueid` | the calling venue, when the value is its ID or starts with its ID followed by `/`; otherwise another venue |
 | `reviewerIds`, inline `submissions` | none |
 
 Expertise selection invitations do not count towards ownership.
