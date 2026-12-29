@@ -690,7 +690,7 @@ def test_expertise_selection_api2(client, openreview_client, helpers, clean_star
                     'abstract': { 'value': original_note.content['abstract'] },
                     'authors': { 'value': ['C.V Lastname']},
                     'authorids': { 'value': original_note.content['authorids'] },
-                    'pdf': {'value': '/pdf/' + 'p' * 40 +'.pdf' },
+                    'pdf': {'value': helpers.upload_file(test_user_client, 'API2/-/Submission', 'pdf') },
                     'keywords': {'value': ['aa'] }
                 }
             ))
