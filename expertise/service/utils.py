@@ -312,8 +312,10 @@ class APIRequest(object):
         if 'id' in entity:
             return openreview_client.get_note(entity['id']).domain
         if 'withVenueid' in entity:
-            venueid = entity['withVenueid']
-            return self.user_id if venueid.startswith(f'{self.user_id}/') else venueid
+            # The API reads commas in a venueid as a list and returns the papers of every venue in it.
+            venue_ids = entity['withVenueid'].split(',')
+            is_own = all(f'{venue_id}/'.startswith(f'{self.user_id}/') for venue_id in venue_ids)
+            return self.user_id if is_own else entity['withVenueid']
         return None
 
     @staticmethod

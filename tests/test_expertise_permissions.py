@@ -348,7 +348,9 @@ def test_venue_is_refused_a_paper_it_cannot_read(local_service, venue, other_pap
     OTHER_SUBMISSIONS,
     {'type': 'Note', 'withVenueid': f'{OTHER_VENUE_ID}/Submission'},
     {'type': 'Note', 'withVenueid': f'{VENUE_ID}2/Submission'},
-], ids=['invitation', 'withVenueid', 'withVenueid that only shares the beginning of the venue ID'])
+    {'type': 'Note', 'withVenueid': f'{VENUE_ID}/Submission,{OTHER_VENUE_ID}/Submission'},
+    {'type': 'Note', 'withVenueid': f',{OTHER_VENUE_ID}/Submission'},
+], ids=['invitation', 'withVenueid', 'withVenueid that only shares the beginning of the venue ID', 'withVenueid list', 'withVenueid list with an empty value'])
 def test_venue_cannot_score_reviewer_ids_against_papers_of_another_venue(local_service, venue, entity_b):
     response = submit(local_service, venue, REVIEWER_IDS, entity_b)
 
@@ -371,7 +373,8 @@ def test_venue_can_score_shared_reviewers_against_its_paper(local_service, venue
     OWN_SUBMISSIONS,
     {'type': 'Note', 'withVenueid': VENUE_ID},
     {'type': 'Note', 'withVenueid': f'{VENUE_ID}/Submission'},
-], ids=['invitation', 'accepted papers by withVenueid', 'submissions by withVenueid'])
+    {'type': 'Note', 'withVenueid': f'{VENUE_ID},{VENUE_ID}/Submission'},
+], ids=['invitation', 'accepted papers by withVenueid', 'submissions by withVenueid', 'both by withVenueid'])
 def test_venue_can_score_shared_reviewers_against_its_papers(local_service, venue, shared_reviewers, own_papers):
     response = submit(local_service, venue, group(shared_reviewers), own_papers)
 
