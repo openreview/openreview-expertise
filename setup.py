@@ -2,12 +2,13 @@ from setuptools import setup
 
 setup(
     name='openreview-expertise',
-    version='2.3.8',
+    version='2.3.9',
     description='OpenReview paper-reviewer affinity modeling',
     url='https://github.com/openreview/openreview-expertise',
     author='OpenReview',
     author_email='info@openreview.net',
     license='MIT',
+    python_requires='>=3.11',
     packages=[
         'expertise'
     ],
@@ -36,7 +37,7 @@ setup(
         'google-cloud-storage',
         'google-cloud-aiplatform',
         'bullmq==2.26.0',
-        'pyarrow==23.0.1'
+        'pyarrow==26.0.1'
     ],
     extras_require={
         'dev': [

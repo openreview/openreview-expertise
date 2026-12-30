@@ -48,7 +48,7 @@ The following table is partially taken from Stelmakh et al., where SPECTER2, Sci
 
 ## Installation
 
-This repository only supports Python 3.8 and above (Python 3.11 is recommended). Python 3.8 and above is required to run SPECTER2.
+This repository requires Python 3.11 or above.
 
 Create and activate a virtual environment, then install the package with pip:
 
