@@ -8,6 +8,7 @@ setup(
     author='OpenReview',
     author_email='info@openreview.net',
     license='MIT',
+    python_requires='>=3.11',
     packages=[
         'expertise'
     ],
