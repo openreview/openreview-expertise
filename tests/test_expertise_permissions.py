@@ -401,8 +401,27 @@ def test_venue_cannot_score_reviewer_ids_against_an_invitation_it_cannot_fetch(l
     assert_refused(local_service, venue, response, 403, NOTHING_OWNED_MESSAGE)
 
 
-def test_an_api_outage_is_not_reported_as_owning_nothing(local_service, venue):
-    outage = openreview.OpenReviewException({'name': 'Error', 'message': 'Bad Gateway', 'status': 502})
+def test_venue_can_score_reviewer_ids_against_an_invitation_without_an_owner(local_service, venue, openreview_client):
+    invitation = openreview_client.get_invitation(OTHER_SUBMISSIONS['invitation'])
+    invitation.domain = None
+    with patch('openreview.api.OpenReviewClient.get_invitation', return_value=invitation):
+        response = submit(local_service, venue, REVIEWER_IDS, OTHER_SUBMISSIONS)
+
+    assert_queued(local_service, venue, response)
+
+
+def test_venue_cannot_own_an_invitation_that_does_not_exist(local_service, venue):
+    response = submit(local_service, venue, REVIEWER_IDS, {'type': 'Note', 'invitation': VENUE_ID})
+
+    assert_refused(local_service, venue, response, 403, NOTHING_OWNED_MESSAGE)
+
+
+@pytest.mark.parametrize('error', [
+    {'name': 'Error', 'message': 'Bad Gateway', 'status': 502},
+    'Bad Gateway',
+], ids=['details', 'text'])
+def test_an_api_outage_is_not_reported_as_owning_nothing(local_service, venue, error):
+    outage = openreview.OpenReviewException(error)
     with patch('openreview.api.OpenReviewClient.get_invitation', side_effect=outage):
         response = submit(local_service, venue, REVIEWER_IDS, OWN_SUBMISSIONS)
 

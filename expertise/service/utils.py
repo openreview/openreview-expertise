@@ -26,7 +26,13 @@ import re
 SUPERUSER_IDS = ['openreview.net', 'OpenReview.net', '~Super_User1']
 SUPPORT_IDS = ['openreview.net/Support', 'OpenReview.net/Support']
 ANY_VENUE_SUBMITTER_IDS = SUPERUSER_IDS + SUPPORT_IDS
+UNKNOWN_OWNER = 'unknown'
 ACTIVE_VENUES_ID = 'active_venues'
+
+def get_api_status(error):
+    """Return the HTTP status the OpenReview API answered with, or None when the error does not carry one."""
+    details = error.args[0] if error.args else None
+    return details.get('status') if isinstance(details, dict) else None
 
 def get_user_id(openreview_client):
     """
@@ -288,10 +294,11 @@ class APIRequest(object):
         if self.user_id in ANY_VENUE_SUBMITTER_IDS or self.user_id in owners:
             return
 
-        invitation_ids = [entity['invitation'] for entity in entities if 'invitation' in entity]
-        if not any(owners) and not invitation_ids:
-            return
-        if any(self._owns_invitation(openreview_client, id) for id in invitation_ids):
+        owners += [
+            self._fetch_invitation_owner(openreview_client, entity['invitation'])
+            for entity in entities if 'invitation' in entity
+        ]
+        if self.user_id in owners or not any(owners):
             return
 
         raise openreview.OpenReviewException(
@@ -308,13 +315,14 @@ class APIRequest(object):
         if '.*' in entity.get('memberOf', ''):
             raise openreview.OpenReviewException('Bad request: memberOf must name a single group')
 
-    def _owns_invitation(self, openreview_client, invitation_id):
+    @staticmethod
+    def _fetch_invitation_owner(openreview_client, invitation_id):
         try:
-            return openreview_client.get_invitation(invitation_id).domain == self.user_id
+            return openreview_client.get_invitation(invitation_id).domain
         except openreview.OpenReviewException as error:
             # The API only returns an expired invitation to its writers, although its submissions can still be scored.
-            if error.args[0].get('status') in (400, 403, 404):
-                return False
+            if get_api_status(error) in (400, 403, 404):
+                return UNKNOWN_OWNER
             raise
 
     def _fetch_owner(self, openreview_client, entity):
