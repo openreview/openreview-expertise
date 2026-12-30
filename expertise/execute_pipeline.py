@@ -384,7 +384,7 @@ def _append_embeddings_to_global_cache(new_embeddings, blob_prefix, job_id, buck
     """Append newly computed in-memory embeddings to the Hive-partitioned GCS Parquet cache.
 
     new_embeddings is a dict mapping filename (e.g. 'pub2vec_specter.jsonl') to a
-    dict of paper_id -> embedding (list of floats). Uses current UTC time for the
+    dict of paper_id -> embedding (float32 numpy array or list of floats). Uses current UTC time for the
     year_month partition and embedding_date.
 
     Returns None on success. Returns {} and logs a warning if pyarrow/pandas are unavailable.
@@ -394,6 +394,7 @@ def _append_embeddings_to_global_cache(new_embeddings, blob_prefix, job_id, buck
         import pandas as pd
         import pyarrow as pa
         import pyarrow.dataset as ds
+        from expertise.embeddings_cache import CACHE_ROWS_PER_GROUP
     except ImportError:
         print("pyarrow/pandas not available; skipping global cache append", flush=True)
         return {}
@@ -462,7 +463,10 @@ def _append_embeddings_to_global_cache(new_embeddings, blob_prefix, job_id, buck
         filtered = df.to_dict('records')
         table = pa.table({
             'paper_id': [r['paper_id'] for r in filtered],
-            'embedding': [r['embedding'] for r in filtered],
+            # Embeddings are float32 numpy arrays (or lists). Pin list<double>:
+            # it is what pyarrow inferred from the lists of Python floats this
+            # cache has always been written with, so every file keeps one schema.
+            'embedding': pa.array([r['embedding'] for r in filtered], type=pa.list_(pa.float64())),
             'model': [r['model'] for r in filtered],
             'year_month': [r['year_month'] for r in filtered],
             'embedding_date': pa.array([r['embedding_date'] for r in filtered], pa.timestamp('ms')),
@@ -472,6 +476,9 @@ def _append_embeddings_to_global_cache(new_embeddings, blob_prefix, job_id, buck
             table,
             gcs_path,
             format="parquet",
+            # Small row groups so later jobs can scan this file without
+            # decoding all of its embeddings at once.
+            max_rows_per_group=CACHE_ROWS_PER_GROUP,
             partitioning=ds.partitioning(
                 pa.schema([
                     ("model", pa.string()),

@@ -81,20 +81,26 @@ class EnsembleModel:
             matrix_path=None,
         )
 
-        # Matrix-level merge replaces the per-tuple merge that previously
-        # iterated ~175M (test, reviewer) pairs in Python. The two component
-        # matrices share row/col ordering because both predictors were fed
-        # the same archives/submissions datasets.
+        # The merge pairs the two matrices position by position, so their rows
+        # and columns must name the same papers/reviewers in the same order.
         print("EnsembleModel: matrix-level merge...", flush=True)
-        specter_m = self.specter_predictor.scores_matrix
+        self._check_same_layout()
+        # Both component matrices are scaled and merged in place, then
+        # released, so no third full-size matrix is allocated. The separate
+        # mul_ calls keep the float ops of a*alpha + b*(1-alpha); add_'s alpha
+        # argument may fuse them and change rounding.
+        merged = self.specter_predictor.scores_matrix
         scincl_m = self.scincl_predictor.scores_matrix
-        merged = specter_m * self.merge_alpha + scincl_m * (1 - self.merge_alpha)
+        scincl_m.mul_(1 - self.merge_alpha)
+        merged.mul_(self.merge_alpha).add_(scincl_m)
+        del scincl_m
+        self.specter_predictor.scores_matrix = None
+        self.scincl_predictor.scores_matrix = None
         if self.normalize_scores:
-            merged = torch.clamp(merged, 0.0, 1.0)
+            merged.clamp_(0.0, 1.0)
         else:
-            merged = torch.clamp(merged, -1.0, 1.0)
-        # Round once, vectorized — matches the previous per-row round(..., 4).
-        merged = (merged * 10000).round() / 10000
+            merged.clamp_(-1.0, 1.0)
+        merged.mul_(10000).round_().div_(10000)
 
         self.scores_matrix = merged
         self.test_id_list = self.specter_predictor.test_id_list
@@ -109,3 +115,14 @@ class EnsembleModel:
             }, matrix_path)
 
         return self.scores_matrix
+
+    def _check_same_layout(self):
+        """Fail loudly rather than merge scores of different papers/reviewers."""
+        specter, scincl = self.specter_predictor, self.scincl_predictor
+        for what, a, b in (("submission (row)", specter.test_id_list, scincl.test_id_list),
+                           ("reviewer/paper (column)", specter.reviewer_ids, scincl.reviewer_ids)):
+            if list(a) != list(b):
+                raise ValueError(
+                    f"SPECTER2 and SciNCL scores have different {what} ids or order "
+                    f"({len(a)} vs {len(b)}); cannot merge them position by position."
+                )

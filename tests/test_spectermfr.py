@@ -165,3 +165,48 @@ def test_sparse_scores(tmp_path, create_smfr):
 
     assert all_users == sparse_users
     assert all_submissions == sparse_submissions
+
+
+def test_legacy_specter_accepts_numpy_cached_embeddings(tmp_path):
+    """The global cache returns float32 numpy arrays, and the legacy SPECTER
+    predictor reads the same cache. It must write the same JSON and compute the
+    same scores whether the cached embeddings are numpy arrays or lists."""
+    from expertise.models.multifacet_recommender.specter import SpecterPredictor
+
+    archive_dir = tmp_path / "archives"
+    archive_dir.mkdir()
+    (archive_dir / "~Rev1.jsonl").write_text(
+        json.dumps({"id": "A", "content": {"title": "A", "abstract": "a"}}) + "\n"
+        + json.dumps({"id": "B", "content": {"title": "B", "abstract": "b"}}) + "\n"
+    )
+    sub_dir = tmp_path / "submissions"
+    sub_dir.mkdir()
+    (sub_dir / "Sub1.jsonl").write_text(json.dumps({"id": "Sub1", "content": {"title": "S", "abstract": "s"}}) + "\n")
+
+    rng = np.random.default_rng(seed=3)
+    pub_arrays = {pid: rng.standard_normal(768).astype(np.float32) for pid in ("A", "B")}
+    sub_arrays = {"Sub1": rng.standard_normal(768).astype(np.float32)}
+
+    def run(as_arrays, work_dir):
+        convert = (lambda e: e) if as_arrays else (lambda e: e.tolist())
+        with patch("expertise.models.multifacet_recommender.specter.AutoTokenizer.from_pretrained", return_value=MagicMock()), \
+             patch("expertise.models.multifacet_recommender.specter.AutoModel.from_pretrained", return_value=MagicMock()):
+            predictor = SpecterPredictor(specter_dir="../expertise-utils/specter/", work_dir=str(work_dir), use_cuda=False)
+        predictor.set_archives_dataset(ArchivesDataset(archives_path=archive_dir))
+        predictor.set_submissions_dataset(SubmissionsDataset(submissions_path=sub_dir))
+        predictor.cached_embeddings = {pid: convert(e) for pid, e in {**pub_arrays, **sub_arrays}.items()}
+        pub_path = work_dir / "pub2vec.jsonl"
+        predictor.publication_embeddings = predictor.embed(
+            os.path.join(predictor.work_dir, "specter_reviewer_paper_data.json"), output_path=pub_path
+        )
+        predictor.submission_embeddings = predictor.embed(
+            os.path.join(predictor.work_dir, "specter_submission_paper_data.json"), output_path=work_dir / "sub2vec.jsonl"
+        )
+        return predictor.all_scores(), pub_path.read_text()
+
+    scores_from_arrays, json_from_arrays = run(True, tmp_path / "arrays")
+    scores_from_lists, json_from_lists = run(False, tmp_path / "lists")
+
+    assert json_from_arrays == json_from_lists
+    assert scores_from_arrays == scores_from_lists
+    assert [(sub, rev) for sub, rev, _ in scores_from_arrays] == [("Sub1", "~Rev1")]
