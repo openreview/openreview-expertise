@@ -145,7 +145,7 @@ The server is implemented in Flask and can be started from the command line:
 python -m expertise.service --host localhost --port 5000
 ```
 
-By default, the app will run on `http://localhost:5000`. The endpoint `/expertise/test` should show a simple page indicating that Flask is running. Accessing the `/expertise` endpoint to compute affinity scores **requires** valid authentication in the headers of the request (i.e submitted from a logged in Python client). Only active venues, the Support group and superusers can submit jobs; see the [service README](expertise/service/README.md)
+By default, the app will run on `http://localhost:5000`. The endpoint `/expertise/test` should show a simple page indicating that Flask is running. Accessing the `/expertise` endpoint to compute affinity scores **requires** valid authentication in the headers of the request (i.e submitted from a logged in Python client)
 
 By default, if using SPECTER and/or MFR, the server config expects the checkpoints to be placed in the following directories:
 ```
