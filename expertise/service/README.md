@@ -36,7 +36,13 @@ A valid request body has the following format:
 ```
 
 Returns code `200` on successful job submission with: `{"job_id": "string"}`\
-Returns code `400` if there was an error in the submitted config
+Returns code `400` if there was an error in the submitted config\
+Returns code `403` if the caller cannot submit jobs, cannot read a group or paper named in the request, or owns nothing in the request\
+Returns code `404` if a group or paper named in the request does not exist
+
+Only members of the `active_venues` group, the Support group and superusers can submit jobs. Organizers must impersonate the venue itself with `client.impersonate(venue_id)`.
+
+A venue must own at least one of the two entities, unless neither has an owner. The owner is the `domain` of the group, paper or invitation, or the venue in `withVenueid`; `reviewerIds` and inline `submissions` have none. Support and superusers are exempt.
 
 ## `GET /expertise/status`
 This endpoint gets the status of a single job with the given `job_id`. A valid request body has the following format:

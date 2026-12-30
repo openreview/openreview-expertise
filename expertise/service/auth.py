@@ -6,7 +6,7 @@ import openreview
 from flask import current_app, g, jsonify, request
 
 from .responses import format_error
-from .utils import get_user_id
+from .utils import get_api_status, get_user_id
 
 
 PUBLIC_GROUP_ID = 'everyone'
@@ -23,9 +23,7 @@ def _verify_token(openreview_client):
 
 
 def _refusal_status(error):
-    details = error.args[0] if error.args else None
-    api_status = details.get('status') if isinstance(details, dict) else None
-    return 403 if api_status in (401, 403) else 500
+    return 403 if get_api_status(error) in (401, 403) else 500
 
 
 def require_auth(func):

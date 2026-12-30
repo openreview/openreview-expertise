@@ -24,6 +24,15 @@ from expertise.utils.utils import generate_job_id
 
 import re
 SUPERUSER_IDS = ['openreview.net', 'OpenReview.net', '~Super_User1']
+SUPPORT_IDS = ['openreview.net/Support', 'OpenReview.net/Support']
+ANY_VENUE_SUBMITTER_IDS = SUPERUSER_IDS + SUPPORT_IDS
+UNKNOWN_OWNER = 'unknown'
+ACTIVE_VENUES_ID = 'active_venues'
+
+def get_api_status(error):
+    """Return the HTTP status the OpenReview API answered with, or None when the error does not carry one."""
+    details = error.args[0] if error.args else None
+    return details.get('status') if isinstance(details, dict) else None
 
 def get_user_id(openreview_client):
     """
@@ -183,6 +192,8 @@ class APIRequest(object):
                 if 'expertise' in source_entity.keys():
                     target_entity['expertise'] = source_entity.pop('expertise')
             elif 'reviewerIds' in source_entity.keys():
+                if entity_id == 'entityB':
+                    raise openreview.OpenReviewException('Bad request: reviewerIds is only supported in entityA')
                 target_entity['reviewerIds'] = _get_from_entity('reviewerIds')
                 # Check for optional expertise field
                 if 'expertise' in source_entity.keys():
@@ -220,7 +231,9 @@ class APIRequest(object):
     def validate(self, openreview_client):
         """Resolve the fields that need an OpenReview client: the caller's
         user_id and any expertise-edge invitation labels. Also enforces caller
-        permissions (e.g. machine_type is restricted to superusers).
+        permissions: who can submit, that they can read the groups and papers
+        they name, that a venue owns one side of the request, and that only
+        superusers set machine_type.
 
         Required on the *worker* path — call this once on the same APIRequest
         instance that will be passed to JobConfig.from_request, so the resolved
@@ -235,10 +248,14 @@ class APIRequest(object):
         calls."""
         self.user_id = get_user_id(openreview_client)
 
+        self._check_caller(openreview_client)
+
         if self.user_id not in SUPERUSER_IDS and self.machine_type is not None:
             raise openreview.OpenReviewException(
                 'Forbidden: Insufficient permissions to set machine type'
             )
+
+        self._check_entities(openreview_client)
 
         if self.entityA.get('type') == 'Group':
             edge_inv = self.entityA.get('expertise')
@@ -259,6 +276,66 @@ class APIRequest(object):
                     self.alternate_inclusion_inv = edge_inv_id
                 else:
                     self.alternate_exclusion_inv = edge_inv_id
+
+    def _check_caller(self, openreview_client):
+        if self.user_id in ANY_VENUE_SUBMITTER_IDS:
+            return
+        if self.user_id not in openreview_client.get_group(ACTIVE_VENUES_ID).members:
+            raise openreview.OpenReviewException(
+                'Forbidden: Only venues can request expertise scores. '
+                'Impersonate the venue with client.impersonate(venue_id) and try again.'
+            )
+
+    def _check_entities(self, openreview_client):
+        entities = (self.entityA, self.entityB)
+        for entity in entities:
+            self._check_sources(entity)
+        owners = [self._fetch_owner(openreview_client, entity) for entity in entities]
+        if self.user_id in ANY_VENUE_SUBMITTER_IDS or self.user_id in owners:
+            return
+
+        owners += [
+            self._fetch_invitation_owner(openreview_client, entity['invitation'])
+            for entity in entities if 'invitation' in entity
+        ]
+        if self.user_id in owners or not any(owners):
+            return
+
+        raise openreview.OpenReviewException(
+            f'Forbidden: Nothing in this request belongs to {self.user_id}. '
+            'At least one entity must be a group or papers of the venue making the request.'
+        )
+
+    @staticmethod
+    def _check_sources(entity):
+        for field in ('memberOf', 'reviewerIds', 'id', 'invitation', 'withVenueid', 'submissions'):
+            if field in entity and not entity[field]:
+                raise openreview.OpenReviewException(f'Bad request: {field} must not be empty')
+        # The API reads '.*' as a pattern, and the client returns only the first group that matches it.
+        if '.*' in entity.get('memberOf', ''):
+            raise openreview.OpenReviewException('Bad request: memberOf must name a single group')
+
+    @staticmethod
+    def _fetch_invitation_owner(openreview_client, invitation_id):
+        try:
+            return openreview_client.get_invitation(invitation_id).domain
+        except openreview.OpenReviewException as error:
+            # The API only returns an expired invitation to its writers, although its submissions can still be scored.
+            if get_api_status(error) in (400, 403, 404):
+                return UNKNOWN_OWNER
+            raise
+
+    def _fetch_owner(self, openreview_client, entity):
+        if 'memberOf' in entity:
+            return openreview_client.get_group(entity['memberOf']).domain
+        if 'id' in entity:
+            return openreview_client.get_note(entity['id']).domain
+        if 'withVenueid' in entity:
+            # The API reads commas in a venueid as a list and returns the papers of every venue in it.
+            venue_ids = entity['withVenueid'].split(',')
+            is_own = all(f'{venue_id}/'.startswith(f'{self.user_id}/') for venue_id in venue_ids)
+            return self.user_id if is_own else entity['withVenueid']
+        return None
 
     @staticmethod
     def _extract_edge_inv_id(edge_inv):
